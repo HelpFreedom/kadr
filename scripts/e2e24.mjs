@@ -5,10 +5,11 @@
 // Requires the workspace to be installed (first fragmentEnsure run).
 import WebSocket from 'ws'
 import { spawn, execFileSync } from 'child_process'
-import { writeFileSync, unlinkSync, readFileSync, existsSync, readdirSync } from 'fs'
+import { writeFileSync, unlinkSync, readFileSync, existsSync, mkdirSync, readdirSync, watch } from 'fs'
 
 const PORT = process.env.KADR_CDP_PORT || 9777
-const ENV_FILE = `${process.env.HOME}/.config/kadr/claude-env.json`
+const USER_DATA = process.env.KADR_USER_DATA || `${process.env.HOME}/.config/kadr`
+const ENV_FILE = `${USER_DATA}/claude-env.json`
 
 // self-contained media: the export check counts smpte-bar pixels below the fragment
 execFileSync('bash', ['-c',
@@ -155,7 +156,8 @@ try {
   // parses. So while the render runs, the cache path must stay empty and the
   // bytes must land in a `.part.` sidecar; the final name appears only on
   // success.
-  const RENDER_DIR = `${process.env.HOME}/.config/kadr/fragment-renders`
+  const RENDER_DIR = `${USER_DATA}/fragment-renders`
+  mkdirSync(RENDER_DIR, { recursive: true })
   const partsOf = () => readdirSync(RENDER_DIR).filter(
     (f) => f.startsWith(fragId) && f.includes('.part.'))
   const finalOf = () => readdirSync(RENDER_DIR).filter(
@@ -163,34 +165,42 @@ try {
   for (const f of finalOf()) unlinkSync(`${RENDER_DIR}/${f}`) // force a real render
   for (const f of partsOf()) unlinkSync(`${RENDER_DIR}/${f}`)
 
-  const renderPromise = evalJs(`(async () =>
-    window.kadr.fragmentRender(${JSON.stringify(fragId)}, { transparent: true })
-  )()`)
-  let sawPart = false
-  let finalDuringRender = null
-  for (let i = 0; i < 600; i++) {
-    if (partsOf().length) {
-      sawPart = true
-      finalDuringRender = finalOf()
-      break
-    }
-    if (finalOf().length) break // finished before we looked
-    await new Promise((r) => setTimeout(r, 50))
+  // A fast mux can create the sidecar and rename it between successive polls.
+  const changes = []
+  const watcher = watch(RENDER_DIR, (_event, name) => {
+    if (name?.startsWith(fragId)) changes.push(name)
+  })
+  let result
+  try {
+    result = await evalJs(`(async () => {
+      const updates = []
+      const stop = window.kadr.onFragmentProgress(event => {
+        if (event.id === ${JSON.stringify(fragId)} && event.phase === 'render') updates.push(event.progress)
+      })
+      try {
+        const rendered = await window.kadr.fragmentRender(${JSON.stringify(fragId)}, { transparent: true })
+        return { rendered, updates }
+      } finally { stop() }
+    })()`)
+  } finally {
+    watcher.close()
   }
-  check('an in-progress render writes to a .part sidecar, not the cache name',
-    sawPart === true, sawPart ? '' : 'never observed a partial file')
-  check('the cache name stays absent until the render succeeds',
-    Array.isArray(finalDuringRender) && finalDuringRender.length === 0,
-    JSON.stringify(finalDuringRender))
+  const firstPart = changes.findIndex(name => name.includes('.part.'))
+  const firstFinal = changes.findIndex(name => !name.includes('.part.'))
+  check('the render writes to a .part sidecar before publishing the cache file',
+    firstPart >= 0 && firstFinal > firstPart, [...new Set(changes)].join(', '))
 
-  const rendered = await renderPromise
+  const { rendered, updates } = result
+  check('render reports progress before completion', updates.some(value => value > 0 && value < 1))
   check('fragment renders to an alpha webm', rendered.path.endsWith('.webm'), rendered.path)
   check('the finished render leaves no .part sidecar behind',
     partsOf().length === 0 && existsSync(rendered.path), partsOf().join(','))
   const probe = execFileSync('ffprobe', ['-v', 'error', '-show_entries',
-    'stream=codec_name,width,r_frame_rate', '-of', 'csv', rendered.path]).toString()
+    'stream=codec_name,width,r_frame_rate,color_range,color_transfer,color_primaries', '-of', 'csv', rendered.path]).toString()
   check('render is vp9 at 60 fps, project width',
     probe.includes('vp9') && probe.includes('60/1'), probe.trim().split('\n')[0])
+  check('the alpha render keeps limited-range sRGB metadata',
+    probe.includes('tv,iec61966-2-1,bt709'), probe.trim().split('\n')[0])
 
   // 5) export composites the fragment over an underlying video
   await evalJs(`(async () => {
@@ -227,9 +237,9 @@ print(bars, text)
   try { envBackup = readFileSync(ENV_FILE, 'utf8') } catch { /* none */ }
   writeFileSync(ENV_FILE, JSON.stringify({ command: 'bash', args: [] }))
   envWritten = true
-  const opened = await evalJs(`(async () => window.kadr.claudeOpen(80, 24, null))()`)
-  const mcp = spawn('node', ['electron/mcp-bridge.cjs', String(opened.port)],
-    { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'inherit'] })
+  await evalJs(`(async () => window.kadr.claudeOpen(80, 24, null))()`)
+  const config = JSON.parse(readFileSync(`${USER_DATA}/kadr-mcp.json`, 'utf8')).mcpServers.kadr
+  const mcp = spawn(config.command, config.args, { stdio: ['pipe', 'pipe', 'inherit'] })
   const pending = new Map()
   let buf = ''
   mcp.stdout.on('data', (d) => {

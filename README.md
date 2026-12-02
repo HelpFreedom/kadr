@@ -218,8 +218,8 @@ Kadr — многодорожечный видеоредактор (Electron + R
   несохранённых изменений и «✓ Сохранено», самовосстановление после
   жёсткого закрытия (никаких зависших процессов), пресеты эффектов и
   поз, общие для всех проектов, интерфейс RU/EN.
-- 🔒 **Чистый `npm audit` в корне Kadr для v0.8.5** — Electron 44 / Chromium 152,
-  Vite 7.3.8 и обновлённые зависимости сборки (спасибо
+- 🔒 **Обновлены зависимости редактора и фрагментов** — Electron 44 / Chromium 152,
+  Vite 7.3.8 и Remotion 4.0.548 (спасибо
   [@Antony-hash512](https://github.com/Antony-hash512) за
   [issue #1](https://github.com/HelpFreedom/kadr/issues/1)).
 
@@ -235,7 +235,7 @@ Electron 44 на Linux поддерживает x64 и ARM64.
 | python3 + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | распознавание речи, авто-субтитры | `pip install faster-whisper "av<19"` (faster-whisper 1.2.1 не работает с PyAV 19); модели скачаются при первом запуске |
 | [Codex CLI](https://github.com/openai/codex) | панель «AI» | опционально, использует ваш существующий вход |
 | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) | панель «AI» | опционально; использует ваш существующий вход |
-| сеть (один раз) | workspace Remotion-фрагментов | `~/kadr-fragments`, ~150 МБ |
+| сеть | workspace Remotion-фрагментов | установка зависимостей в `~/kadr-fragments` и загрузка браузера для рендера |
 | ключ [ElevenLabs](https://elevenlabs.io) | озвучка | опционально; вводится в настройках озвучки и хранится вне проекта |
 | python ≥ 3.11 + torch | поиск дефектов озвучки | опционально; путь к интерпретатору — настройка, без него модуль честно вырождается в обычную озвучку |
 
@@ -246,6 +246,8 @@ git clone https://github.com/HelpFreedom/kadr.git && cd kadr
 npm install
 npm run dev
 ```
+
+При первом обращении к фрагментам Kadr обновляет стандартные зависимости в существующей рабочей папке. Первый экспорт после обновления заново рендерит нужные фрагменты. Для собственных настроек рендера используется `remotion.config.ts` в рабочей папке.
 
 ## Выбор AI-ассистента
 

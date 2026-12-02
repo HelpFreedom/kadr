@@ -10,6 +10,7 @@ import { join, basename, dirname } from 'path'
 import { createHash } from 'crypto'
 import { homedir, tmpdir } from 'os'
 import { connect } from 'net'
+import { createRequire } from 'node:module'
 import type { FragmentSpec, FragmentInfo } from '@shared/types'
 // files Kadr keeps in the workspace's src/_kadr (see electron/fragment-kit)
 import VITE_CONFIG from './fragment-kit/vite.config.ts?raw'
@@ -85,18 +86,23 @@ async function netEnv(): Promise<Record<string, string>> {
 
 // ------------------------------------------------------------- scaffolding
 
-// What the workspace needs. Old workspaces are brought up to this list in
-// place (migrateWorkspace) — package.json used to be written only when it was
-// missing, so a dependency added later never reached an existing install and
-// the three.js packages had to be added by hand.
+const REMOTION_VERSION = '4.0.548'
+const PREVIOUS_REMOTION = '4.0.247'
+const VITE_VERSION = '7.3.8'
+const VITE_REACT_VERSION = '5.2.0'
+// The 4.0.548 renderer pins ws 8.21.0. Use the patched 8.x release.
+const RENDERER_OVERRIDE = `@remotion/renderer@${REMOTION_VERSION}`
+const PATCHED_WS = '8.23.1'
+const TRANSITIVE_UPDATES = ['baseline-browser-mapping', 'browserslist', 'nanoid', 'postcss', 'source-map-js', 'terser']
+
 const WS_DEPS: Record<string, string> = {
   '@react-three/fiber': '8.17.14',
-  '@remotion/cli': '4.0.247',
-  '@remotion/player': '4.0.247',
-  '@remotion/three': '4.0.247',
+  '@remotion/cli': REMOTION_VERSION,
+  '@remotion/player': REMOTION_VERSION,
+  '@remotion/three': REMOTION_VERSION,
   react: '18.3.1',
   'react-dom': '18.3.1',
-  remotion: '4.0.247',
+  remotion: REMOTION_VERSION,
   three: '0.170.0',
   // mesh intersection tests for the 3D kit's collision check
   'three-mesh-bvh': '0.8.3'
@@ -106,16 +112,17 @@ const WS_DEV_DEPS: Record<string, string> = {
   // three ships no types: without these every r3f material in a fragment
   // was a false type error
   '@types/three': '0.170.0',
-  '@vitejs/plugin-react': '4.3.1',
+  '@vitejs/plugin-react': VITE_REACT_VERSION,
   typescript: '5.5.4',
-  vite: '5.4.8'
+  vite: VITE_VERSION
 }
 const PKG_JSON = JSON.stringify({
   name: 'kadr-fragments',
   private: true,
   description: 'Kadr video editor: Remotion fragment compositions (managed; src/fragments/* are yours)',
   dependencies: WS_DEPS,
-  devDependencies: WS_DEV_DEPS
+  devDependencies: WS_DEV_DEPS,
+  overrides: { [RENDERER_OVERRIDE]: { ws: PATCHED_WS } }
 }, null, 2) + '\n'
 
 const TSCONFIG = `{
@@ -277,19 +284,65 @@ async function regenRegistry() {
   ].join('\n'))
 }
 
-/** Bring an existing workspace up to WS_DEPS / TSCONFIG in place; true when
-    some declared package is not installed yet. Only ADDS: a version the
-    user pinned, a dependency of their own, an option they set are kept. */
+type WorkspaceManifest = {
+  name?: string
+  dependencies?: Record<string, string>
+  devDependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+  overrides?: Record<string, unknown>
+}
+
+const isRemotionPackage = (name: string) => name === 'remotion' || name.startsWith('@remotion/')
+
+/** Update the pins created by Kadr. Keep custom Remotion and Vite families
+    together, as their packages are released and tested against each other. */
 async function migrateWorkspace(): Promise<boolean> {
   const pkgPath = join(WORKSPACE, 'package.json')
-  try {
-    const pkg = JSON.parse(await fs.readFile(pkgPath, 'utf8'))
-    let changed = false
-    const has = (n: string) => !!(pkg.dependencies?.[n] || pkg.devDependencies?.[n])
-    for (const [n, v] of Object.entries(WS_DEPS)) if (!has(n)) { (pkg.dependencies ??= {})[n] = v; changed = true }
-    for (const [n, v] of Object.entries(WS_DEV_DEPS)) if (!has(n)) { (pkg.devDependencies ??= {})[n] = v; changed = true }
-    if (changed) await fs.writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
-  } catch { /* unreadable package.json: npm install will say so */ }
+  const original = await fs.readFile(pkgPath, 'utf8')
+  const pkg: WorkspaceManifest = JSON.parse(original)
+  const originalPins = JSON.stringify(pkg)
+  const dependencies = pkg.dependencies ??= {}
+  const devDependencies = pkg.devDependencies ??= {}
+  const sections = [dependencies, devDependencies, pkg.optionalDependencies ?? {}]
+  const pins = () => ({ ...devDependencies, ...dependencies, ...pkg.optionalDependencies })
+  const remotionPins = sections.flatMap(Object.entries).filter(([name]) => isRemotionPackage(name))
+  const managesRemotion = pkg.name === 'kadr-fragments' && remotionPins.every(([, version]) =>
+    version === PREVIOUS_REMOTION || version === REMOTION_VERSION)
+  if (managesRemotion) {
+    for (const section of sections) {
+      for (const [name, version] of Object.entries(section)) {
+        if (isRemotionPackage(name) && version === PREVIOUS_REMOTION) section[name] = REMOTION_VERSION
+      }
+    }
+    const overrides = pkg.overrides ??= {}
+    const hasWsOverride = Object.keys(overrides).some(name => name === 'ws' || name.startsWith('ws@') ||
+      name === '@remotion/renderer' || name.startsWith('@remotion/renderer@'))
+    if (!hasWsOverride) overrides[RENDERER_OVERRIDE] = { ws: PATCHED_WS }
+  }
+
+  const vitePins = { vite: ['5.4.8', VITE_VERSION], '@vitejs/plugin-react': ['4.3.1', VITE_REACT_VERSION] }
+  const managesVite = pkg.name === 'kadr-fragments' && sections.every(section =>
+    Object.entries(vitePins).every(([name, versions]) => !section[name] || versions.includes(section[name])))
+  if (managesVite) {
+    for (const section of sections) {
+      for (const [name, [oldVersion, newVersion]] of Object.entries(vitePins)) {
+        if (section[name] === oldVersion) section[name] = newVersion
+      }
+    }
+  }
+
+  const beforeAdd = pins()
+  const remotionVersion = managesRemotion ? REMOTION_VERSION
+    : beforeAdd.remotion ?? remotionPins[0]?.[1] ?? REMOTION_VERSION
+  for (const [name, version] of Object.entries(WS_DEPS)) {
+    if (!beforeAdd[name]) dependencies[name] = isRemotionPackage(name) ? remotionVersion : version
+  }
+  for (const [name, version] of Object.entries(WS_DEV_DEPS)) {
+    if (!beforeAdd[name]) devDependencies[name] = version
+  }
+  const changed = JSON.stringify(pkg) !== originalPins
+  if (changed) await writeManaged(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
+
   const tsPath = join(WORKSPACE, 'tsconfig.json')
   try {
     const ts = JSON.parse(await fs.readFile(tsPath, 'utf8'))
@@ -299,8 +352,26 @@ async function migrateWorkspace(): Promise<boolean> {
     if (!co.paths?.['@kadr/*']) { co.paths = { ...(co.paths ?? {}), '@kadr/*': ['src/_kadr/*'] }; changed = true }
     if (changed) await fs.writeFile(tsPath, JSON.stringify(ts, null, 2) + '\n')
   } catch { /* hand-edited with comments: leave it alone */ }
-  return [...Object.keys(WS_DEPS), ...Object.keys(WS_DEV_DEPS)]
-    .some((n) => !existsSync(join(WORKSPACE, 'node_modules', n, 'package.json')))
+  if (changed) return true
+  // Also recover if the manifest was saved but npm did not finish installing it.
+  const declared = pins()
+  const installedMatches = async (path: string, version: string) => {
+    if (!/^\d+\.\d+\.\d+$/.test(version)) return existsSync(path)
+    try { return JSON.parse(await fs.readFile(path, 'utf8')).version === version }
+    catch { return false }
+  }
+  const required = [...Object.keys(WS_DEPS), ...Object.keys(WS_DEV_DEPS)]
+  const matches = await Promise.all(required.map(name =>
+    installedMatches(join(WORKSPACE, 'node_modules', name, 'package.json'), declared[name])))
+  if (!matches.every(Boolean)) return true
+  if ((pkg.overrides?.[RENDERER_OVERRIDE] as { ws?: string } | undefined)?.ws === PATCHED_WS) {
+    try {
+      const require = createRequire(pkgPath)
+      const rendererRequire = createRequire(require.resolve('@remotion/renderer'))
+      return !(await installedMatches(rendererRequire.resolve('ws/package.json'), PATCHED_WS))
+    } catch { return true }
+  }
+  return false
 }
 
 /**
@@ -325,7 +396,14 @@ async function pruneProjectLinks(): Promise<void> {
   }
 }
 
-async function ensureWorkspace(
+let preparingWorkspace: ReturnType<typeof prepareWorkspace> | null = null
+
+function ensureWorkspace(onProgress?: (phase: string, p: number) => void) {
+  preparingWorkspace ??= prepareWorkspace(onProgress).finally(() => { preparingWorkspace = null })
+  return preparingWorkspace
+}
+
+async function prepareWorkspace(
   onProgress?: (phase: string, p: number) => void
 ): Promise<{ dir: string; installed: boolean }> {
   await fs.mkdir(FRAG_DIR(), { recursive: true })
@@ -352,7 +430,11 @@ async function ensureWorkspace(
     onProgress?.('install', 0)
     const extraEnv = await netEnv()
     await new Promise<void>((resolve, reject) => {
-      const child = spawn('npm', ['install', '--no-audit', '--no-fund'], {
+      // npm install alone keeps vulnerable transitive resolutions in older lockfiles.
+      const args = existsSync(join(WORKSPACE, 'package-lock.json'))
+        ? ['update', ...TRANSITIVE_UPDATES]
+        : ['install']
+      const child = spawn('npm', [...args, '--no-audit', '--no-fund'], {
         cwd: WORKSPACE,
         env: { ...process.env, ...extraEnv },
         stdio: ['ignore', 'pipe', 'pipe']
@@ -362,7 +444,7 @@ async function ensureWorkspace(
       child.on('error', reject)
       child.on('close', (code) => {
         if (code === 0) resolve()
-        else reject(new Error(`npm install failed (${code}): ${err.slice(-600)}`))
+        else reject(new Error(`npm ${args[0]} failed (${code}): ${err.slice(-600)}`))
       })
     })
     installed = true
@@ -771,6 +853,8 @@ async function writeRenderConfig(): Promise<string> {
     "import { kadrWebpack } from './src/_kadr/webpack'",
     '',
     'Config.overrideWebpackConfig(kadrWebpack(process.cwd()))',
+    '// Shared-memory capture can replace the PNG frames of an opaque render with JPEG.',
+    'Config.setDisableSharedMemoryCapture?.(true)',
     '',
     '// VP9 (every transparent fragment) with row multithreading: remotion runs',
     '// libvpx-vp9 with no speed flags. -row-mt 1 encodes 10-80 % faster depending',
@@ -779,8 +863,23 @@ async function writeRenderConfig(): Promise<string> {
     '// 62.33 vs 62.34). Chained after an override of your own, if any;',
     '// KADR_VP9_ROW_MT=0 in the environment turns it off.',
     'const previousFfmpeg = ConfigInternals.getFfmpegOverrideFunction()',
+    'let explicitColor = false',
     'Config.overrideFfmpegCommand(({ type, args }) => {',
-    '  const out = previousFfmpeg({ type, args })',
+    '  let out = previousFfmpeg({ type, args })',
+    "  const codec = out[out.indexOf('-c:v') + 1]",
+    "  const videoOutput = codec === 'libx264' || codec === 'libvpx-vp9' || codec === 'copy'",
+    '  // The old Chromium PNGs supplied sRGB tags to the encoder; the new PNGs omit them.',
+    '  explicitColor ||= out.some(arg => /^-(colorspace|color_range|color_primaries|color_trc)(:|$)/.test(arg))',
+    "  if (type === 'stitcher' && videoOutput && !explicitColor) {",
+    '    const output = out.at(-1)',
+    "    const mp4 = out[out.lastIndexOf('-f') + 1] === 'mp4' || output?.endsWith('.mp4')",
+    "    const color = ['-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'iec61966-2-1']",
+    '    // MP4 is remuxed again for fast start. Carry the tags in the H.264 stream.',
+    "    if (mp4 && !out.some(arg => /^-bsf(?::v(?::|$)|$)/.test(arg))) {",
+    "      color.push('-bsf:v', 'h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=13')",
+    '    }',
+    '    out = [...out.slice(0, -1), ...color, ...out.slice(-1)]',
+    '  }',
     "  if (process.env.KADR_VP9_ROW_MT === '0' || out.includes('-row-mt')) return out",
     "  const i = out.indexOf('libvpx-vp9')",
     "  return i > 0 && out[i - 1].startsWith('-c:v') ? [...out.slice(0, i + 1), '-row-mt', '1', ...out.slice(i + 1)] : out",
@@ -862,8 +961,8 @@ async function renderFragment(
     total = Math.floor(Number(meta.durationInFrames) || 0)
   } catch { /* meta is optional for the decision */ }
   const ext = transparent ? 'webm' : 'mp4'
-  // 'q2' marks the render settings generation — old low-quality cache misses
-  const base = `${id}-${fragmentHash(id)}-q2${transparent ? '-a' : ''}`
+  // The renderer and its browser changed; regenerate old derived renders on demand.
+  const base = `${id}-${fragmentHash(id)}-q3${transparent ? '-a' : ''}`
   const full = join(renderDir(), `${base}.${ext}`)
   // the picture's own length: the container runs longer (remotion's silent
   // audio track ends up to ~60 ms after the last frame), and a clip looping
@@ -915,7 +1014,7 @@ async function renderFragment(
   // replaces VP8 for alpha (dramatically better on sharp graphics), and a
   // low CRF keeps this intermediate visually lossless — the final export
   // pass re-encodes it once more.
-  const args = ['remotion', 'render', '--config=kadr.remotion.config.ts', 'src/_entries/current.tsx', id, tmp, '--log=error', '--image-format=png']
+  const args = ['remotion', 'render', '--config=kadr.remotion.config.ts', 'src/_entries/current.tsx', id, tmp, '--log=warn', '--image-format=png']
   if (transparent) args.push('--codec=vp9', '--pixel-format=yuva420p', '--crf=12')
   else args.push('--codec=h264', '--crf=15')
   if (partial) args.push(`--frames=${f0}-${f1}`)

@@ -214,8 +214,8 @@ captions to this part”, watch it happen live in the preview.
   unsaved-changes indicator with “✓ Saved” feedback, self-healing after
   hard closes (no lingering processes), effect & pose presets shared
   across projects, RU/EN interface.
-- 🔒 **Clean `npm audit` at the Kadr root in v0.8.5** — Electron 44 / Chromium 152,
-  Vite 7.3.8 and updated build dependencies (thanks to
+- 🔒 **Updated editor and fragment dependencies** — Electron 44 / Chromium 152,
+  Vite 7.3.8 and Remotion 4.0.548 (thanks to
   [@Antony-hash512](https://github.com/Antony-hash512) for
   [issue #1](https://github.com/HelpFreedom/kadr/issues/1)).
 
@@ -231,7 +231,7 @@ Electron 44 supports x64 and ARM64 on Linux.
 | python3 + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | speech-to-text, auto-captions | `pip install faster-whisper "av<19"` (faster-whisper 1.2.1 does not work with PyAV 19); models download on first use |
 | [Codex CLI](https://github.com/openai/codex) | the “AI” panel | optional, uses your existing login |
 | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) | the “AI” panel | optional; uses your existing login |
-| network (one-time) | Remotion fragments workspace | `~/kadr-fragments`, ~150 MB |
+| network | Remotion fragments workspace | installs dependencies in `~/kadr-fragments` and downloads the render browser |
 | an [ElevenLabs](https://elevenlabs.io) key | voice-over | optional; entered in the voice-over settings and kept outside the project |
 | python ≥ 3.11 with torch | voice-over defect detection | optional; the interpreter is a setting, and without it the module degrades to plain voice-over instead of breaking |
 
@@ -242,6 +242,8 @@ git clone https://github.com/HelpFreedom/kadr.git && cd kadr
 npm install
 npm run dev
 ```
+
+The first use of fragments updates the standard dependencies in an existing workspace. The first export after the update renders the fragments it needs again. Put custom render settings in the workspace's `remotion.config.ts`.
 
 ## Choosing an AI assistant
 

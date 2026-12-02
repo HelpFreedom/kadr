@@ -1,18 +1,21 @@
 #!/usr/bin/env node
-// MCP stdio server bridging Claude Code to the running Kadr editor.
-// Spawned by claude itself (see kadr-mcp.json); forwards tool calls to the
+// MCP stdio server bridging the embedded assistant to Kadr.
+// Spawned by the CLI; forwards tool calls to the
 // editor's local HTTP bridge (port = argv[2]), which evaluates JS in the
 // renderer where window.kadrEditor lives.
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
 const { z } = require('zod')
 const http = require('http')
+const { readFileSync, promises: fs } = require('node:fs')
+const { join } = require('node:path')
 
 const PORT = Number(process.argv[2])
-// Per-session secret for /eval. The editor generates it and passes it here
-// through the generated --mcp-config, so it never touches disk in a
-// world-readable place beyond that file; without it the bridge answers 403.
-const TOKEN = process.argv[3] || process.env.KADR_MCP_TOKEN || ''
+// Per-session secret for the editor bridge. Claude passes it via kadr-mcp.json
+// and Codex reads it from the private session file.
+const handshake = !process.argv[3] && process.env.KADR_MCP_HANDSHAKE
+const codex = handshake ? JSON.parse(readFileSync(handshake, 'utf8')) : null
+const TOKEN = process.argv[3] || codex?.token || process.env.KADR_MCP_TOKEN || ''
 if (!PORT) {
   console.error('usage: mcp-bridge.cjs <editor-bridge-port> <token>')
   process.exit(1)
@@ -93,6 +96,23 @@ const server = new McpServer({ name: 'kadr', version: '1.0.0' }, {
   instructions: 'This server controls the live Kadr video editor. Use kadr_state to inspect the open project. ' +
     'Export only when requested. Kadr editing guidance is in ' + require('path').join(__dirname, 'skills', 'kadr-editor', 'SKILL.md')
 })
+
+if (codex) {
+  server.registerTool('kadr_skill', {
+    description: 'Read a bundled Kadr skill: editor for the basics, music for rhythm and sound, ' +
+      'motion for titles and fragments, 3d for models. To follow a link to references/*.md, pass its file name as reference.',
+    inputSchema: {
+      name: z.enum(['kadr-editor', 'kadr-music', 'kadr-motion', 'kadr-3d']),
+      reference: z.string().regex(/^[a-z0-9-]+\.md$/).optional()
+    }
+  }, async ({ name, reference }) => {
+    try {
+      const dir = join(__dirname, 'skills', name)
+      const path = reference ? join(dir, 'references', reference) : join(dir, 'SKILL.md')
+      return { content: [{ type: 'text', text: await fs.readFile(path, 'utf8') }] }
+    } catch (e) { return asError(e) }
+  })
+}
 
 server.registerTool('kadr_state', {
   description:
@@ -391,7 +411,7 @@ server.registerTool('kadr_review_begin', {
       sound: plan ? plan.sound : undefined,
       next: b.mode === 'review'
         ? (plan && plan.clipIds.length ? 'kadr_check({clipIds, pixels:true}), then ' : '') +
-          'kadr_review_frames() and Read every sheet; then kadr_review_submit with at most 3 defects'
+          'kadr_review_frames() and inspect every sheet; then kadr_review_submit with at most 3 defects'
         : 'kadr_review_frames() renders the prior defects\' times; verify each, then kadr_review_submit with `verified`'
     })
   } catch (e) { return asError(e) }
@@ -400,7 +420,8 @@ server.registerTool('kadr_review_begin', {
 server.registerTool('kadr_review_frames', {
   description:
     'CRITIC ONLY. Renders frames of the open review round into contact sheets (WYSIWYG, fragments ' +
-    'included) and returns their paths — Read every one. Without `times` it renders the plan Kadr ' +
+    'included) and returns their paths' + (codex ? ' and inline images. Inspect every sheet. ' : ' — Read every one. ') +
+    'Without `times` it renders the plan Kadr ' +
     'chose at kadr_review_begin; with `times` (timeline seconds inside the range) those frames, e.g. ' +
     'a few at width 1280 to read small text. A round may render at most 60 frames; the sheets of a ' +
     'saved project go to <projectDir>/kadr-reviews/. ~1–5 s per frame.',
@@ -429,19 +450,22 @@ server.registerTool('kadr_review_frames', {
     const cols = w >= 1600 ? 1 : w >= 900 ? 2 : 3
     const per = cols * cols
     const sheets = []
+    const images = []
     for (let i = 0; i < take.length; i += per) {
       const chunk = take.slice(i, i + per)
       const r = await editorEval(`
-        const r = await window.kadrEditor.contactSheet(${JSON.stringify({ times: chunk, cols: Math.min(cols, chunk.length), width: w, dir: g.dir || undefined })})
-        return { path: r.path, frames: r.frames.map((f) => ({ t: f.t, label: f.label })) }`)
+        const r = await window.kadrEditor.contactSheet(${JSON.stringify({ times: chunk, cols: Math.min(cols, chunk.length), width: w, dir: g.dir || undefined, inline: !!codex })})
+        return { path: r.path, image: r.image, frames: r.frames.map((f) => ({ t: f.t, label: f.label })) }`)
       sheets.push({ path: r.path, frames: r.frames.map((f) => ({ ...f, why: why.get(f.t) })) })
+      if (r.image) images.push({ type: 'image', mimeType: 'image/jpeg', data: r.image })
       await critic({ op: 'sheets', id: reviewId, paths: [r.path] })
     }
-    return asText({
+    const result = asText({
       sheets,
       notRendered: ts.length - take.length || undefined,
       outsideRange: outside || undefined
     })
+    return { content: [...result.content, ...images] }
   } catch (e) { return asError(e) }
 })
 

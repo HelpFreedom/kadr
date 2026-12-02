@@ -12,6 +12,7 @@ import type { AiProvider } from '@shared/types'
 import type { IPty } from 'node-pty'
 import { criticOp, criticTurn, criticNewSession, registerCriticIpc } from './critic'
 import { syncSkills } from './skillSync'
+import { CODEX_CRITIC, prepareCodexSession } from './codex'
 
 // The session inherits this process's environment MINUS the markers of any
 // Claude session that launched the editor (see SESSION_MARKERS). Anything extra the
@@ -49,6 +50,7 @@ interface Session {
   pty: IPty
   server: Server
   port: number
+  dispose?: () => void
 }
 
 let session: Session | null = null
@@ -373,28 +375,13 @@ async function claudeArgs(cfg: ClaudeConfig, port: number, token: string): Promi
   ]
 }
 
-async function codexArgs(bin: string, port: number, env: Record<string, string>): Promise<string[]> {
-  // A shared Codex daemon may have been started with a different proxy.
-  // Older standalone CLIs have no daemon and do not accept this switch.
-  const standalone = await new Promise<boolean>((resolve) => {
-    execFile(bin, ['--help'], { env, timeout: 3000 }, (err, help) =>
-      resolve(!err && help.includes('--no-daemon')))
-  })
-  const args = [join(app.getAppPath(), 'electron', 'mcp-bridge.cjs'), String(port)]
-  return [
-    ...(standalone ? ['--no-daemon'] : []),
-    '-c', 'mcp_servers.kadr.command="node"',
-    '-c', `mcp_servers.kadr.args=${JSON.stringify(args)}`,
-    '-c', 'mcp_servers.kadr.env_vars=["KADR_MCP_TOKEN"]'
-  ]
-}
-
 async function spawnSession(
   win: BrowserWindow,
   cols: number,
   rows: number,
   cwd: string | null,
-  provider: AiProvider
+  provider: AiProvider,
+  generation: number
 ): Promise<{ ok: boolean; port?: number; error?: string }> {
   killSession() // a reopen without a close in between
   const cfg = await userConfig()
@@ -416,15 +403,23 @@ async function spawnSession(
   let dir = cwd || app.getPath('home')
   try { await fs.access(dir) } catch { dir = app.getPath('home') }
 
+  let prepare: Awaited<ReturnType<typeof prepareCodexSession>> | undefined
   try {
-    criticNewSession()
     const env = sessionEnv(overrides)
-    const args = provider === 'codex'
-      ? await codexArgs(bin, bridge.port, env)
-      : await claudeArgs(cfg, bridge.port, bridge.token)
-    if (provider === 'codex') env.KADR_MCP_TOKEN = bridge.token
+    if (provider === 'codex') {
+      delete env.CODEX_THREAD_ID
+      delete env.KADR_MCP_TOKEN
+      delete env.KADR_MCP_HANDSHAKE
+      const critic = (await loadAgents())[CODEX_CRITIC]
+      if (!critic) throw new Error('Kadr is missing its bundled critic definition')
+      prepare = await prepareCodexSession({ bin, node: (await which('node')) ?? 'node', cwd: dir, env,
+        assets: join(app.getAppPath(), 'electron'), port: bridge.port, token: bridge.token, hint: SYSTEM_HINT, critic })
+    }
+    const args = prepare ? prepare.args : await claudeArgs(cfg, bridge.port, bridge.token)
     // lazy import: node-pty is native — a load failure must not break the app
     const pty = await import('node-pty')
+    if (generation !== sessionGen || win.isDestroyed()) throw new Error('superseded')
+    criticNewSession()
     // Watchdog wrapper: claude runs exec'd in the pty foreground (same pid
     // as the wrapper, TUI unaffected); a background subshell nukes the whole
     // process group if this Electron process dies hard — otherwise a busy
@@ -444,7 +439,7 @@ async function spawnSession(
     })
     // publish BEFORE wiring the handlers: data emitted between spawn and the
     // assignment would otherwise be dropped by the identity guard below
-    const mine: Session = { pty: p, server: bridge.server, port: bridge.port }
+    const mine: Session = { pty: p, server: bridge.server, port: bridge.port, dispose: prepare?.dispose }
     session = mine
     // both handlers are keyed to THIS session: a pty that outlived its panel
     // (a kill that lost a race, say) must never paint into the live terminal
@@ -452,6 +447,7 @@ async function spawnSession(
       if (session === mine) win.webContents.send('claude:data', data)
     })
     p.onExit(({ exitCode }) => {
+      mine.dispose?.()
       // only announce deaths of the CURRENT session: deliberate closes
       // (panel toggle, StrictMode remount) drop `session` before killing
       if (session === mine) {
@@ -463,6 +459,7 @@ async function spawnSession(
     return { ok: true, port: bridge.port }
   } catch (err) {
     bridge.server.close()
+    prepare?.dispose()
     return { ok: false, error: String(err) }
   }
 }
@@ -479,6 +476,7 @@ function killSession() {
     try { process.kill(-pid, 'SIGKILL') } catch { /* already gone */ }
   }, 1500)
   s.server.close()
+  s.dispose?.()
 }
 
 /**
@@ -505,7 +503,7 @@ function openSession(
   const gen = ++sessionGen
   const job = sessionChain.then(() =>
     gen === sessionGen
-      ? spawnSession(win, cols, rows, cwd, provider)
+      ? spawnSession(win, cols, rows, cwd, provider, gen)
       : { ok: false, error: 'superseded' }
   )
   sessionChain = job.catch(() => undefined)
@@ -562,5 +560,8 @@ export function registerClaudeIpc(getWin: () => BrowserWindow | null) {
     try { session?.pty.resize(Math.max(20, cols), Math.max(5, rows)) } catch { /* dying */ }
   })
   ipcMain.handle('claude:close', () => closeSession())
-  app.on('before-quit', closeSession)
+  app.on('before-quit', () => {
+    sessionGen++
+    killSession()
+  })
 }

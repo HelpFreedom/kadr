@@ -244,6 +244,11 @@ npm run dev
 
 Install and sign in to the CLI you want to use. Click **AI** in the toolbar and choose **Claude Code** or **Codex**. Select **Use as default** to open that terminal directly next time. The gear beside AI lets you change the default or restore **Ask every time**. The setting takes effect the next time you open the panel.
 
+Embedded Codex loads Kadr’s core skill on startup. It can add the music,
+motion and 3D skills as needed. An independent critic examines rendered
+frames and saves its report in Checks. The integration applies to the
+session launched from the Kadr window. [Details](FEATURES.md#26-ai-ассистент)
+
 ![Kadr AI settings with Codex selected as the default assistant](docs/ai-settings.png)
 
 Both CLIs inherit the editor’s proxy settings. An existing proxy override in `~/.config/kadr/claude-env.json` applies to both.
@@ -346,7 +351,7 @@ it acts.
 
 - **Black Triangle** — repository owner: direction, acceptance, and all of
   the editing and audio expertise behind the features.
-- **Codex** (OpenAI) — assistant selection, proxy verification, and documentation for this release.
+- **Codex** (OpenAI) — embedded Codex integration, proxy verification and documentation.
 
 ## License
 

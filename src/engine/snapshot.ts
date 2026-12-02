@@ -203,6 +203,7 @@ export async function snapshotFrame(opts: {
 }
 
 export interface SheetResult {
+  image?: string
   path: string
   width: number
   height: number
@@ -222,6 +223,7 @@ export async function contactSheet(opts: {
   cols?: number
   width?: number
   dir?: string
+  inline?: boolean
 }): Promise<SheetResult> {
   const st = () => useEditor.getState()
   if (!previewCanvas) throw new Error('preview is not mounted')
@@ -264,7 +266,22 @@ export async function contactSheet(opts: {
   const buf = await pngOf(sheet)
   const base = `${p.name || 'kadr'}_sheet_${stamp(times[0], p.fps)}_${times.length}`
   const path = await window.kadr.saveSnapshot(dir, base, buf)
-  return { path, width: sheet.width, height: sheet.height, frames }
+  return { path, width: sheet.width, height: sheet.height, frames, ...(opts.inline && { image: inlineSheet(sheet) }) }
+}
+
+/** Keep even a worst-case 60-sheet MCP reply below the transport limit. */
+function inlineSheet(sheet: HTMLCanvasElement): string {
+  const scaled = document.createElement('canvas')
+  const g = scaled.getContext('2d')!
+  let scale = Math.min(1, 2048 / Math.max(sheet.width, sheet.height))
+  for (;;) {
+    scaled.width = Math.max(1, Math.round(sheet.width * scale))
+    scaled.height = Math.max(1, Math.round(sheet.height * scale))
+    g.drawImage(sheet, 0, 0, scaled.width, scaled.height)
+    const image = scaled.toDataURL('image/jpeg', 0.82).split(',')[1]
+    if (image.length <= 150_000) return image
+    scale *= 0.8
+  }
 }
 
 /** "0:42.40 · f2544" plus "· такт 17.3" when beat markers carry bars. */

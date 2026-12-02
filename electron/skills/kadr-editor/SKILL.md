@@ -107,8 +107,9 @@ the evidence and one local fix. Kadr chooses which frames it sees, not you.
   edits (moving or trimming a clip, a gain, a value the user dictated), audio
   work, answers to questions, or when the user said to skip it. A long run that
   builds scenes one after another: one critic per finished scene, on its range.
-- **How:** the Agent tool, `subagent_type: "kadr-critic"`. The prompt holds the
-  range in timeline seconds and, VERBATIM, the user's own requirements that
+- **How:** launch `kadr-critic` with the Agent tool in Claude Code or as a
+  fresh Codex subagent (`fork_turns: "none"`). The prompt holds the range in
+  timeline seconds and, VERBATIM, the user's own requirements that
   apply (style, rules, facts, things they asked to avoid). Never your
   intentions, explanations or a list of what you did — that is what the
   critic is there to be free of. Wait for its answer.

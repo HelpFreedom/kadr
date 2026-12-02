@@ -214,16 +214,19 @@ captions to this part”, watch it happen live in the preview.
   unsaved-changes indicator with “✓ Saved” feedback, self-healing after
   hard closes (no lingering processes), effect & pose presets shared
   across projects, RU/EN interface.
-- 🔒 **Clean `npm audit`** — Electron 42 / Chromium 148, vite 7, fresh
-  tar: 0 known vulnerabilities in the dependency tree (thanks to
+- 🔒 **Clean `npm audit` at the Kadr root in v0.8.5** — Electron 44 / Chromium 152,
+  Vite 7.3.8 and updated build dependencies (thanks to
   [@Antony-hash512](https://github.com/Antony-hash512) for
   [issue #1](https://github.com/HelpFreedom/kadr/issues/1)).
 
 ## Requirements
 
+Electron 44 supports x64 and ARM64 on Linux.
+
 | Component | Needed for | Notes |
 |---|---|---|
-| Node.js ≥ 20 | everything | |
+| Node.js ≥ 22.12 | install, launch and build | minimum for Electron and Vite |
+| Python 3, make, C++ compiler | install on Linux | required to build `node-pty` |
 | ffmpeg + ffprobe | import, audio mix, export | in PATH; the filter-graph-from-file syntax is picked per version (before 7.0 and from 7.0, 9.x included) |
 | python3 + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | speech-to-text, auto-captions | `pip install faster-whisper "av<19"` (faster-whisper 1.2.1 does not work with PyAV 19); models download on first use |
 | [Codex CLI](https://github.com/openai/codex) | the “AI” panel | optional, uses your existing login |
@@ -236,7 +239,7 @@ captions to this part”, watch it happen live in the preview.
 
 ```bash
 git clone https://github.com/HelpFreedom/kadr.git && cd kadr
-npm install        # postinstall rebuilds node-pty for Electron
+npm install
 npm run dev
 ```
 

@@ -53,7 +53,7 @@
 ### Запуск
 
 ```bash
-npm install          # один раз (postinstall сам пересоберёт node-pty под Electron)
+npm install          # один раз
 npm run dev          # запуск в режиме разработки
 npm run build        # production-сборка в out/
 npm run typecheck    # проверка типов (рендерер + main-процесс)

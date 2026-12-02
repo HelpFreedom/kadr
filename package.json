@@ -1,6 +1,6 @@
 {
   "name": "kadr",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Kadr — GPU-accelerated multi-track video editor with AI integration",
   "main": "out/main/main.js",
   "author": "Black Triangle",
@@ -10,7 +10,7 @@
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
-    "postinstall": "electron-rebuild -f -w node-pty"
+    "postinstall": "install-electron"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -29,16 +29,15 @@
     "zustand": "^4.5.5"
   },
   "devDependencies": {
-    "@electron/rebuild": "^4.0.4",
     "@types/node": "^20.14.0",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.2.0",
-    "electron": "^42.4.0",
+    "electron": "^44.12.0",
     "electron-vite": "^5.0.0",
     "typescript": "^5.5.4",
-    "vite": "^7.3.1"
+    "vite": "^7.3.8"
   },
   "contributors": [
     "Black Triangle",

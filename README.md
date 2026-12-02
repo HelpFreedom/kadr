@@ -218,16 +218,19 @@ Kadr — многодорожечный видеоредактор (Electron + R
   несохранённых изменений и «✓ Сохранено», самовосстановление после
   жёсткого закрытия (никаких зависших процессов), пресеты эффектов и
   поз, общие для всех проектов, интерфейс RU/EN.
-- 🔒 **Чистый `npm audit`** — Electron 42 / Chromium 148, vite 7,
-  свежий tar: 0 известных уязвимостей в зависимостях (спасибо
+- 🔒 **Чистый `npm audit` в корне Kadr для v0.8.5** — Electron 44 / Chromium 152,
+  Vite 7.3.8 и обновлённые зависимости сборки (спасибо
   [@Antony-hash512](https://github.com/Antony-hash512) за
   [issue #1](https://github.com/HelpFreedom/kadr/issues/1)).
 
 ## Требования
 
+Electron 44 на Linux поддерживает x64 и ARM64.
+
 | Компонент | Для чего | Примечание |
 |---|---|---|
-| Node.js ≥ 20 | всё | |
+| Node.js ≥ 22.12 | установка, запуск и сборка | минимум для Electron и Vite |
+| Python 3, make, C++-компилятор | установка на Linux | нужны для сборки `node-pty` |
 | ffmpeg + ffprobe | импорт, аудиомикс, экспорт | в PATH; синтаксис графа из файла подбирается под версию (до 7.0 и с 7.0, включая 9.x) |
 | python3 + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | распознавание речи, авто-субтитры | `pip install faster-whisper "av<19"` (faster-whisper 1.2.1 не работает с PyAV 19); модели скачаются при первом запуске |
 | [Codex CLI](https://github.com/openai/codex) | панель «AI» | опционально, использует ваш существующий вход |
@@ -240,7 +243,7 @@ Kadr — многодорожечный видеоредактор (Electron + R
 
 ```bash
 git clone https://github.com/HelpFreedom/kadr.git && cd kadr
-npm install        # postinstall пересоберёт node-pty под Electron
+npm install
 npm run dev
 ```
 

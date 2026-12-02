@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, protocol, net, clipboard } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, protocol, net, clipboard, nativeImage } from 'electron'
 import { join, dirname, basename } from 'path'
 import { promises as fs, createReadStream, statSync, existsSync, appendFileSync, accessSync, constants as fsConstants } from 'fs'
 import { tmpdir } from 'os'
@@ -717,8 +717,16 @@ function registerIpc() {
   // IMAGE (e.g. Telegram's «Копировать изображение» — photos can't even be
   // dragged out of tdesktop, paste is the ergonomic route into the editor).
   ipcMain.handle('media:clipboard-paste', async () => {
-    let uriList = ''
-    try { uriList = clipboard.read('text/uri-list') || '' } catch { /* format absent */ }
+    const items = await clipboard.read()
+    const readClipboardBlob = async (mime: 'text/uri-list' | 'image/png' | 'image/jpeg') => {
+      // Some native sources expose MIME types as raw OS formats (e.g. JPEG on X11).
+      for (const format of [mime, `electron application/osclipboard;format="${mime}"`] as const) {
+        const item = items.find(entry => entry.types.includes(format))
+        if (item) return item.getType(format)
+      }
+    }
+    const files = await readClipboardBlob('text/uri-list')
+    const uriList = files ? await files.text() : ''
     const paths: string[] = []
     for (const line of uriList.split(/\r?\n/)) {
       const u = line.trim()
@@ -726,8 +734,11 @@ function registerIpc() {
       try { paths.push(decodeURIComponent(new URL(u).pathname)) } catch { /* malformed */ }
     }
     if (paths.length) return paths
-    const img = clipboard.readImage()
-    if (!img.isEmpty()) {
+    for (const format of ['image/png', 'image/jpeg'] as const) {
+      const data = await readClipboardBlob(format)
+      if (!data) continue
+      const img = nativeImage.createFromBuffer(Buffer.from(await data.arrayBuffer()))
+      if (img.isEmpty()) continue
       const buf = img.toPNG()
       const dir = await importedDir()
       const tag = createHash('sha1').update(buf).digest('hex').slice(0, 10)

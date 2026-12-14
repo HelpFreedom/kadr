@@ -4,17 +4,18 @@
 // muxes/transcodes into the final file.
 import { Muxer, StreamTarget } from 'mp4-muxer'
 import type {
-  ExportPreset, ExportProgress, Project, AudioSegment, MediaAsset, Clip
+  ExportPreset, ExportProgress, Project, MediaAsset, Clip
 } from '@shared/types'
 import { uid } from '@/state/store'
 import { Compositor } from '@/gl/compositor'
 import {
-  MediaPool, drawFrame, frameSignature, videoLayersAt, clipSourceTime, overlapFades,
+  MediaPool, drawFrame, frameSignature, videoLayersAt, clipSourceTime,
   type BlendFrame
 } from './player'
 import { Mp4FrameSource } from './demux'
 import { chromiumCanDecode } from './codecs'
-import { evalAnim, gainCurveField } from './anim'
+import { collectRangeAudio } from './audioSegments'
+import { sourceTimeAt } from '@shared/clipTime'
 import { activity } from './autosave'
 import { projectDuration } from '@/state/store'
 import { logInfo, logWarn } from './log'
@@ -31,57 +32,6 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export interface TimeRange {
   start: number
   end: number
-}
-
-/**
- * Audio segments intersected with the export range and shifted to its start.
- * Clips extended beyond their source loop, which yields several sub-segments;
- * speed is handed to ffmpeg as an atempo chain, fades as afade windows.
- */
-function collectAudioSegments(project: Project, range: TimeRange): AudioSegment[] {
-  const segs: AudioSegment[] = []
-  for (const track of project.tracks) {
-    if (track.muted) continue
-    for (const clip of track.clips) {
-      if (clip.kind !== 'media' || clip.muted) continue
-      const asset = project.assets.find((a) => a.id === clip.assetId)
-      if (!asset?.hasAudio) continue
-      const speed = clip.speed || 1
-      const span = Math.max(0.05, asset.duration - clip.inPoint) // source seconds available
-      const from = Math.max(clip.start, range.start)
-      const to = Math.min(clip.start + clip.duration, range.end)
-      if (to - from < 0.001) continue
-      const gain = evalAnim(clip.gain, 0) * track.gain
-      // overlapping neighbours on the track auto-crossfade
-      const { fadeIn, fadeOut } = overlapFades(track, clip)
-
-      let local = from - clip.start // clip-local timeline position
-      const localEnd = to - clip.start
-      while (local < localEnd - 0.001) {
-        const srcOff = (local * speed) % span
-        const untilWrap = (span - srcOff) / speed // timeline seconds until the loop wraps
-        const segDur = Math.min(untilWrap, localEnd - local)
-        // clip-global fades clipped to this sub-segment's local window
-        const fiLocal = local < fadeIn ? Math.min(fadeIn - local, segDur) : 0
-        const tail = clip.duration - (local + segDur)
-        const foLocal = tail < fadeOut ? Math.min(fadeOut - tail, segDur) : 0
-        segs.push({
-          path: asset.path,
-          inPoint: clip.inPoint + srcOff,
-          duration: segDur * speed,
-          start: clip.start + local - range.start,
-          gain,
-          speed,
-          fadeIn: fiLocal,
-          fadeOut: foLocal,
-          // keyframed gain, as the preview plays it (kadr#41)
-          ...gainCurveField(clip.gain, track.gain, local, segDur)
-        })
-        local += segDur
-      }
-    }
-  }
-  return segs
 }
 
 function avcCodecString(width: number, height: number, fps: number): string {
@@ -112,10 +62,17 @@ export function startExport(
   opts?: ExportOptions
 ): ExportHandle {
   let cancelled = false
+  let active = false
+  let begun = false
+  const controller = new AbortController()
+  const signal = controller.signal
   const done = run()
   return {
     cancel: () => {
+      if (!active || cancelled) return
       cancelled = true
+      controller.abort()
+      if (begun) void window.kadr.exportCancel().catch(() => { /* already closed */ })
       // a fragment render runs in main and knows nothing of this flag: without
       // this the render (and remotion's ffmpeg under it) went on for minutes
       // after «Отмена»
@@ -125,6 +82,9 @@ export function startExport(
   }
 
   async function run(): Promise<void> {
+    if (activity.switching) {
+      throw new Error('Дождитесь завершения открытия проекта или переноса исходников и повторите экспорт.')
+    }
     // ONE export at a time. The raw encoder in the preload is a single global
     // ffmpeg, and main's export state and the fragment render queue are shared
     // too: a second export started while one ran (a script's and the dialog's,
@@ -134,10 +94,21 @@ export function startExport(
     if (activity.exporting) {
       throw new Error('уже идёт другой экспорт — дождитесь его или отмените')
     }
-    activity.exporting = true
+    activity.exporting = active = true
+    // Revalidate paths once per export. A cached file may have been removed
+    // or the original replaced during the previous session.
+    alphaPacks.clear()
+    undecodable.clear()
+    traits.clear()
     try {
       await runInner()
+    } catch (err) {
+      if (!signal.aborted) controller.abort()
+      if (begun) await window.kadr.exportCancel().catch(() => { /* already closed */ })
+      if (cancelled) throw new Error('cancelled')
+      throw err
     } finally {
+      active = false
       activity.exporting = false
     }
   }
@@ -145,21 +116,23 @@ export function startExport(
   // main's audio mix + mux. A failure there must fail `done` (kadr#27); an
   // older main answered nothing at all, which still means success
   async function finishMux(): Promise<void> {
+    if (cancelled) throw new Error('cancelled')
     const r = await window.kadr.exportVideoDone()
+    begun = false
     if (r && r.ok === false) throw new Error(r.cancelled ? 'cancelled' : r.error)
   }
 
   async function runInner(): Promise<void> {
-    // remotion fragments render exactly once (content-hash cached) and turn
-    // into ordinary media clips for the rest of the pipeline
-    project = await materializeFragments(project, onProgress, () => cancelled)
-    if (cancelled) throw new Error('cancelled')
     const width = preset.width === 'project' ? project.width : preset.width
     const height = preset.height === 'project' ? project.height : preset.height
     const fps = preset.fps === 'project' ? project.fps : preset.fps
     const span: TimeRange = range ?? { start: 0, end: projectDuration(project) }
     const duration = span.end - span.start
-    if (duration <= 0) throw new Error('empty project')
+    if (!Number.isFinite(duration) || span.start < 0 || duration <= 0) throw new Error('empty project')
+    project = await materializeFragments(project, span, !!preset.audioOnly, onProgress, () => cancelled)
+    if (cancelled) throw new Error('cancelled')
+    const audioSegments = collectRangeAudio(project, span.start, span.end)
+    if (preset.audioOnly && !audioSegments.length) throw new Error('В выбранном диапазоне нет звука')
 
     await window.kadr.exportBegin({
       projectName: project.name,
@@ -169,8 +142,14 @@ export function startExport(
       height,
       fps,
       duration,
-      audioSegments: collectAudioSegments(project, span)
+      audioSegments,
+      sourcePaths: [
+        ...project.assets.map(a => a.path),
+        ...(project.texts ?? []).map(doc => doc.path)
+      ]
     })
+    begun = true
+    if (cancelled) throw new Error('cancelled')
 
     if (preset.audioOnly) {
       await finishMux()
@@ -213,7 +192,7 @@ export function startExport(
     // while up to RAW_AHEAD transfers are still in flight (ffmpeg encodes
     // in its own process in parallel anyway).
     const useRaw = opts?.encoder !== 'webcodecs'
-    const rawBuf = useRaw ? new Uint8Array(rw * rh * 4) : null
+    let rawBuf: Uint8Array<ArrayBuffer> | null = null
     const RAW_AHEAD = 3
     const rawInFlight: Promise<void>[] = []
     // frames travel over a local binary WebSocket when main offers one:
@@ -242,91 +221,103 @@ export function startExport(
     // Pixels were identical at every depth; only the pacing changed.
     let rawDirect: string | null = null
     let handedOver = false // main has the direct encoder's file (exportUseVideo)
+    const stopEncoding = () => {
+      if (rawDirect && !handedOver) window.kadr.rawEncodeKill()
+      try { encoder?.close() } catch { /* already closed */ }
+      try { rawWs?.close() } catch { /* already closed */ }
+    }
+    signal.addEventListener('abort', stopEncoding, { once: true })
     const slots: Uint8Array[] = []
     const slotPending: (Promise<void> | null)[] = [null, null]
-    if (useRaw) {
-      const codec = preset.ffmpegVideo === 'copy' ? 'libx264' : preset.ffmpegVideo
-      try {
-        rawDirect = await window.kadr.rawEncodeStart({
-          width: rw, height: rh, outWidth: width, outHeight: height,
-          fps, codec, bitrate: preset.videoBitrate, outputPath
-        })
-        for (let s = 0; s < 2; s++) slots.push(new Uint8Array(rw * rh * 4))
-      } catch (err) {
-        logWarn('экспорт', 'прямой кодировщик недоступен, работаю запасным путём', err)
-        rawDirect = null
-      }
-      if (!rawDirect) {
-        const wsPort = await window.kadr.exportRawBegin(rw, rh, fps, width, height)
-        if (wsPort > 0) {
-          rawWs = await new Promise<WebSocket | null>((res) => {
-            const s = new WebSocket(`ws://127.0.0.1:${wsPort}`)
-            s.binaryType = 'arraybuffer'
-            s.onopen = () => res(s)
-            s.onerror = () => res(null) // IPC fallback
-          })
-        }
-      }
-      console.info(`[kadr] export encoder: ffmpeg x264 (${rawDirect ? 'direct' : rawWs ? 'ws' : 'ipc'} pipe)`)
-    } else {
-      muxer = new Muxer({
-        target: new StreamTarget({
-          onData: (data, position) => {
-            const copy = data.slice().buffer
-            writeChain = writeChain.then(() => window.kadr.exportVideoChunk(copy, position))
-          },
-          chunked: true
-        }),
-        video: { codec: 'avc', width, height },
-        fastStart: false,
-        firstTimestampBehavior: 'offset'
-      })
-      encoder = new VideoEncoder({
-        output: (chunk, meta) => muxer!.addVideoChunk(chunk, meta),
-        error: (e) => { encodeError = e }
-      })
-      const baseConfig: VideoEncoderConfig = {
-        codec: avcCodecString(width, height, fps),
-        width,
-        height,
-        bitrate: preset.videoBitrate,
-        framerate: fps,
-        latencyMode: 'quality'
-      }
-      // prefer the GPU encoder (VAAPI) and fall back to software when missing
-      let config: VideoEncoderConfig = { ...baseConfig, hardwareAcceleration: 'prefer-hardware' }
-      const hw = await VideoEncoder.isConfigSupported(config).catch(() => null)
-      if (!hw?.supported) config = { ...baseConfig, hardwareAcceleration: 'no-preference' }
-      console.info(`[kadr] export encoder: webcodecs ${hw?.supported ? 'hardware' : 'software'}`)
-      encoder.configure(config)
-    }
-
-    // webcodecs path renders into the muxed stream directly ('copy' presets
-    // never re-encode), so its frames must already be preset-sized: blit the
-    // project-sized canvas into a centered fit rectangle when sizes differ
+    // Encoder setup may fail before the first frame. Keep it inside the
+    // disposal scope as well, including the WebCodecs configuration.
     let fit: { c: HTMLCanvasElement; g: CanvasRenderingContext2D
                dx: number; dy: number; dw: number; dh: number } | null = null
-    if (!useRaw && (width !== rw || height !== rh)) {
-      const c = document.createElement('canvas')
-      c.width = width
-      c.height = height
-      const s = Math.min(width / rw, height / rh)
-      const dw = Math.round(rw * s)
-      const dh = Math.round(rh * s)
-      fit = { c, g: c.getContext('2d')!,
-              dx: Math.floor((width - dw) / 2), dy: Math.floor((height - dh) / 2), dw, dh }
-    }
-
-    // stage timing accumulators — one summary line at export end shows where
-    // the milliseconds go (decode / draw / readback / encode backpressure)
-    const stat = { prepare: 0, draw: 0, read: 0, encode: 0, gc: 0 }
-    let mark = 0
-    const lap = (key: keyof typeof stat) => {
-      const now = performance.now()
-      stat[key] += now - mark
-      mark = now
-    }
     try {
+      if (useRaw) {
+        const codec = preset.ffmpegVideo === 'copy' ? 'libx264' : preset.ffmpegVideo
+        try {
+          rawDirect = await window.kadr.rawEncodeStart({
+            width: rw, height: rh, outWidth: width, outHeight: height,
+            fps, codec, bitrate: preset.videoBitrate, outputPath
+          })
+        } catch (err) {
+          logWarn('экспорт', 'прямой кодировщик недоступен, работаю запасным путём', err)
+          rawDirect = null
+        }
+        if (cancelled) throw new Error('cancelled')
+        if (rawDirect) {
+          for (let s = 0; s < 2; s++) slots.push(new Uint8Array(rw * rh * 4))
+        } else {
+          rawBuf = new Uint8Array(rw * rh * 4)
+          const wsPort = await window.kadr.exportRawBegin(rw, rh, fps, width, height)
+          if (wsPort > 0) {
+            rawWs = await new Promise<WebSocket | null>((res) => {
+              const s = new WebSocket(`ws://127.0.0.1:${wsPort}`)
+              s.binaryType = 'arraybuffer'
+              s.onopen = () => res(s)
+              s.onerror = () => res(null) // IPC fallback
+            })
+          }
+        }
+        console.info(`[kadr] export encoder: ffmpeg x264 (${rawDirect ? 'direct' : rawWs ? 'ws' : 'ipc'} pipe)`)
+      } else {
+        muxer = new Muxer({
+          target: new StreamTarget({
+            onData: (data, position) => {
+              const copy = data.slice().buffer
+              writeChain = writeChain.then(() => window.kadr.exportVideoChunk(copy, position))
+              writeChain.catch(() => { /* propagated after finalize */ })
+            },
+            chunked: true
+          }),
+          video: { codec: 'avc', width, height },
+          fastStart: false,
+          firstTimestampBehavior: 'offset'
+        })
+        encoder = new VideoEncoder({
+          output: (chunk, meta) => muxer!.addVideoChunk(chunk, meta),
+          error: (e) => { encodeError = e }
+        })
+        const baseConfig: VideoEncoderConfig = {
+          codec: avcCodecString(width, height, fps),
+          width,
+          height,
+          bitrate: preset.videoBitrate,
+          framerate: fps,
+          latencyMode: 'quality'
+        }
+        // prefer the GPU encoder (VAAPI) and fall back to software when missing
+        let config: VideoEncoderConfig = { ...baseConfig, hardwareAcceleration: 'prefer-hardware' }
+        const hw = await VideoEncoder.isConfigSupported(config).catch(() => null)
+        if (!hw?.supported) config = { ...baseConfig, hardwareAcceleration: 'no-preference' }
+        console.info(`[kadr] export encoder: webcodecs ${hw?.supported ? 'hardware' : 'software'}`)
+        encoder.configure(config)
+      }
+
+      // webcodecs path renders into the muxed stream directly ('copy' presets
+      // never re-encode), so its frames must already be preset-sized: blit the
+      // project-sized canvas into a centered fit rectangle when sizes differ
+      if (!useRaw && (width !== rw || height !== rh)) {
+        const c = document.createElement('canvas')
+        c.width = width
+        c.height = height
+        const s = Math.min(width / rw, height / rh)
+        const dw = Math.round(rw * s)
+        const dh = Math.round(rh * s)
+        fit = { c, g: c.getContext('2d')!,
+                dx: Math.floor((width - dw) / 2), dy: Math.floor((height - dh) / 2), dw, dh }
+      }
+
+      // stage timing accumulators — one summary line at export end shows where
+      // the milliseconds go (decode / draw / readback / encode backpressure)
+      const stat = { prepare: 0, draw: 0, read: 0, encode: 0, gc: 0 }
+      let mark = 0
+      const lap = (key: keyof typeof stat) => {
+        const now = performance.now()
+        stat[key] += now - mark
+        mark = now
+      }
       const totalFrames = Math.max(1, Math.round(duration * fps))
       for (let k = 0; k < totalFrames; k++) {
         if (cancelled) throw new Error('cancelled')
@@ -339,6 +330,7 @@ export function startExport(
         const t = span.start + (k + 0.5) / fps
         mark = performance.now()
         await prepareFrame(project, t, pool, fps, sources, frames, blends, packedClips)
+        if (cancelled) throw new Error('cancelled')
         lap('prepare')
         if (blurSamples > 1) {
           const sub = (s: number) => t + ((s + 0.5) / blurSamples - 0.5) * (0.5 / fps)
@@ -397,15 +389,18 @@ export function startExport(
               }
               lap('read')
               slotPending[s] = window.kadr.rawEncodeFrame(slots[s])
+              slotPending[s]!.catch(() => { /* propagated on reuse or drain */ })
             }
           } else if (rawWs) {
             comp.readPixels(rawBuf!)
             rawWs.send(rawBuf!) // copies synchronously — the buffer is reusable
-            while (rawWs.bufferedAmount > 64_000_000) await sleep(2)
+            while (!cancelled && rawWs.readyState === WebSocket.OPEN && rawWs.bufferedAmount > 64_000_000) await sleep(2)
             if (rawWs.readyState !== WebSocket.OPEN) throw new Error('raw frame socket died')
           } else {
             comp.readPixels(rawBuf!)
-            rawInFlight.push(window.kadr.exportRawFrame(rawBuf!.buffer))
+            const write = window.kadr.exportRawFrame(rawBuf!.buffer)
+            write.catch(() => { /* propagated on reuse or drain */ })
+            rawInFlight.push(write)
             if (rawInFlight.length >= RAW_AHEAD) await rawInFlight.shift()
           }
         } else {
@@ -418,9 +413,10 @@ export function startExport(
             timestamp: Math.round((k * 1e6) / fps),
             duration: Math.round(1e6 / fps)
           })
-          encoder!.encode(frame, { keyFrame: k % (Math.round(fps) * 2) === 0 })
-          frame.close()
-          while (encoder!.encodeQueueSize > 8) await sleep(4)
+          try {
+            encoder!.encode(frame, { keyFrame: k % (Math.round(fps) * 2) === 0 })
+          } finally { frame.close() }
+          while (!cancelled && !encodeError && encoder!.encodeQueueSize > 8) await sleep(4)
         }
         if (k % 5 === 0 || k === totalFrames - 1) {
           onProgress({ phase: 'video', progress: (k + 1) / totalFrames })
@@ -434,27 +430,20 @@ export function startExport(
           // The 1 s margin covers motion-blur sub-samples and overlap
           // transitions; a deleted entry would simply re-open on demand.
           const horizon = t - 1
-          let released = false
           for (const [clipId, src] of sources) {
             const end = clipEnds.get(clipId)
             if (end !== undefined && end < horizon) {
               src?.close()
               sources.delete(clipId)
               packedClips.delete(clipId) // a re-open decides its own layout
-              released = true
             }
           }
-          if (released) {
-            const keep = new Set<string>()
-            for (const [clipId, end] of clipEnds) {
-              if (end >= horizon) keep.add(clipId)
-            }
-            pool.prune(keep)
-          }
+          pool.releasePassed(clipEnds, horizon)
           comp.collect() // drop GPU textures idle for 300+ frames
           lap('gc')
         }
       }
+      if (cancelled) throw new Error('cancelled')
       console.info('[kadr] export stage ms/frame:', JSON.stringify(Object.fromEntries(
         Object.entries(stat).map(([k2, v]) => [k2, Math.round((v / totalFrames) * 100) / 100])
       )))
@@ -465,7 +454,7 @@ export function startExport(
           if (slotPending[s]) await slotPending[s]
           comp.finishRead(s, slots[s])
           slotPending[s] = window.kadr.rawEncodeFrame(slots[s])
-          for (const p of slotPending) if (p) await p
+          await Promise.all(slotPending)
           await window.kadr.rawEncodeEnd()
           await window.kadr.exportUseVideo(rawDirect)
           handedOver = true
@@ -473,7 +462,9 @@ export function startExport(
           if (rawWs) {
             // TCP delivers in order: once our close handshake completes, main
             // has every frame — only then may raw-end flush the encoder
-            while (rawWs.bufferedAmount > 0) await sleep(5)
+            while (!cancelled && rawWs.readyState === WebSocket.OPEN && rawWs.bufferedAmount > 0) await sleep(5)
+            if (cancelled) throw new Error('cancelled')
+            if (rawWs.readyState !== WebSocket.OPEN) throw new Error('raw frame socket died')
             await new Promise<void>((res) => {
               rawWs!.onclose = () => res()
               rawWs!.close()
@@ -504,9 +495,10 @@ export function startExport(
       // in the session log as two «unhandled rejection» failures on every
       // ordinary cancel (HelpFreedom/kadr#17)
       for (const p of slotPending) p?.catch(() => { /* superseded by err */ })
-      await window.kadr.exportCancel().catch(() => { /* already gone */ })
+      if (!signal.aborted) controller.abort()
       throw err
     } finally {
+      signal.removeEventListener('abort', stopEncoding)
       try { rawWs?.close() } catch { /* already closed */ }
       try { encoder?.close() } catch { /* already closed */ }
       for (const src of sources.values()) src?.close()
@@ -535,121 +527,103 @@ export function startExport(
   ): Promise<void> {
     frames.clear()
     blends?.clear()
-    const waits: Promise<void>[] = []
     const seen = new Set<string>()
-    const seekElement = (clipId: string, asset: MediaAsset, srcT: number) => {
-      const el = pool.get(clipId, asset)
-      if (!(el instanceof HTMLVideoElement)) return Promise.resolve()
-      el.muted = true
-      el.pause()
-      return seekVideo(el, srcT, 0.45 / fps)
-    }
-    for (const { clip, asset } of videoLayersAt(project, t)) {
-      if (!asset || seen.has(clip.id)) continue
+    await Promise.all(videoLayersAt(project, t).map(async ({ clip, track, asset }) => {
+      if (clip.kind !== 'media' || track.gain <= 0.001 || seen.has(clip.id)) return
       seen.add(clip.id)
-      if (asset.kind === 'image') {
-        const el = pool.get(clip.id, asset) as HTMLImageElement
-        if (!el.complete) waits.push(el.decode().catch(() => { /* skip broken */ }))
-        continue
-      }
-      if (asset.kind !== 'video') continue
-      const srcT = clipSourceTime(clip, asset, t - clip.start)
-      let src = sources.get(clip.id)
-      if (src === undefined) {
-        const fastOff = (globalThis as { KADR_DISABLE_FAST_DECODE?: boolean }).KADR_DISABLE_FAST_DECODE
-        // a rotated or HDR recording decodes fine — and WRONG (unrotated
-        // frames, untone-mapped colour): straight to the intermediate below
-        const bent = !fastOff && (await videoTraits(asset)).bent
-        src = fastOff || bent ? null : await Mp4FrameSource.open(asset)
-        const noPack = (globalThis as { KADR_DISABLE_ALPHA_PACK?: boolean }).KADR_DISABLE_ALPHA_PACK
-        if (!src && !fastOff && !noPack && asset.hasAlpha) {
-          // Alpha video (VP9-alpha WebM — every transparent Remotion
-          // fragment — ProRes 4444, HEVC-alpha) has no WebCodecs decode
-          // path: the element fallback seeks per frame at ~0.2 s each, so
-          // exports crawled at ~4 fps. A cached lossless H.264 mp4 holding
-          // the colour over its alpha matte decodes at full speed and the
-          // shader splits it back apart, pixel for pixel.
-          const alt = await alphaPackedFallback(asset)
-          if (alt) {
-            src = await Mp4FrameSource.open(alt, { alphaPacked: true })
-            if (src) packed?.add(clip.id)
-          }
+      if (!asset) throw new Error(`Нет источника клипа ${clip.id} на ${t.toFixed(3)} с`)
+      try {
+        if (asset.kind === 'image') {
+          const el = pool.get(clip.id, asset) as HTMLImageElement
+          if (!el.complete) await decodeImage(el, signal)
+          if (!el.naturalWidth || !el.naturalHeight) throw new Error('пустое изображение')
+          return
         }
-        if (!src && !fastOff) {
-          // Chromium can't decode some codecs at all (HEVC without VAAPI,
-          // ProRes, mpeg4, …): WebCodecs rejects them and a <video> element
-          // renders 0×0 — the element path would export black. Re-encode
-          // once to a cached full-res intermediate (H.264, or VP9+alpha
-          // WebM for alpha sources) and decode that instead: mp4 through
-          // the fast path, webm through the element via a pool override.
-          // The same intermediate serves two more cases the fast path gets
-          // WRONG rather than black: a rotated recording (WebCodecs hands out
-          // the stored, unrotated frames — a phone's portrait clip exported
-          // lying on its side while the preview showed it upright, measured)
-          // and an HDR one (tone-mapped to SDR on the way, electron/hdr.ts).
-          const alt = await intermediateFallback(asset)
-          if (alt) {
-            src = await Mp4FrameSource.open(alt)
-            if (!src) pool.setSourceOverride(clip.id, alt.path)
-          }
-        }
-        sources.set(clip.id, src)
-        console.info(`[kadr] export decode for ${asset.name}: ` +
-          `${src ? (packed?.has(clip.id) ? 'webcodecs (packed alpha)' : 'webcodecs') : 'element'}`)
-      }
-      if (src) {
-        const s = src
-        // blend only when the source can't fill every project frame (25 fps
-        // footage in a 60 fps project, slow motion); matched or faster
-        // sources stay untouched — no blanket softening
-        // Frame blending composites the successor frame OVER the main one,
-        // which only reproduces lerp(A, B, w) while the layer is opaque: with
-        // per-pixel alpha the two passes stack (0.5 → 0.56 effective alpha,
-        // measured), so alpha sources stay unblended — exactly as they were
-        // before they had a fast decode path at all.
-        const srcRate = asset.hasAlpha
-          ? 1
-          : ((clip.speed || 1) * (asset.fps || fps)) / fps
-        waits.push(
-          s.frameAt(srcT).then(
-            (f) => {
-              if (f) {
-                frames.set(clip.id, f)
-                const nx = blends && srcRate < 0.999 ? s.next() : null
-                if (nx) {
-                  const t0 = f.timestamp
-                  const t1 = nx.timestamp
-                  const us = srcT * 1e6
-                  if (t1 > t0 + 1000) {
-                    const w = Math.min(1, Math.max(0, (us - t0) / (t1 - t0)))
-                    if (w > 0.02) blends!.set(clip.id, { frame: nx, w })
-                  }
-                }
-                return
-              }
-              // no frame is never acceptable — fall back so the output can
-              // only ever be slower, not frozen
-              logWarn('экспорт', `${asset.name}: быстрый декодер не дал кадр, перехожу на перемотку`)
-              sources.set(clip.id, null)
-              packed?.delete(clip.id) // element frames are plain RGBA
-              s.close()
-              return seekElement(clip.id, asset, srcT)
-            },
-            () => {
-              // fast path died (codec quirk?) — element seeks from here on
-              logWarn('экспорт', `${asset.name}: быстрый декодер отказал, перехожу на перемотку`)
-              sources.set(clip.id, null)
-              packed?.delete(clip.id) // element frames are plain RGBA
-              s.close()
-              return seekElement(clip.id, asset, srcT)
+        if (asset.kind !== 'video') return
+        const srcT = clipSourceTime(clip, asset, t - clip.start)
+        let src = sources.get(clip.id)
+        if (src === undefined) {
+          const fastOff = (globalThis as { KADR_DISABLE_FAST_DECODE?: boolean }).KADR_DISABLE_FAST_DECODE
+          // a rotated or HDR recording decodes fine — and WRONG (unrotated
+          // frames, untone-mapped colour): straight to the intermediate below
+          const bent = !fastOff && (await videoTraits(asset)).bent
+          src = fastOff || bent ? null : await Mp4FrameSource.open(asset, { signal })
+          const noPack = (globalThis as { KADR_DISABLE_ALPHA_PACK?: boolean }).KADR_DISABLE_ALPHA_PACK
+          if (!src && !fastOff && !noPack && asset.hasAlpha) {
+            // Alpha video (VP9-alpha WebM — every transparent Remotion
+            // fragment — ProRes 4444, HEVC-alpha) has no WebCodecs decode
+            // path: the element fallback seeks per frame at ~0.2 s each, so
+            // exports crawled at ~4 fps. A cached lossless H.264 mp4 holding
+            // the colour over its alpha matte decodes at full speed and the
+            // shader splits it back apart, pixel for pixel.
+            const alt = await alphaPackedFallback(asset)
+            if (alt) {
+              src = await Mp4FrameSource.open(alt, { alphaPacked: true, signal })
+              if (src) packed?.add(clip.id)
             }
-          )
-        )
-      } else {
-        waits.push(seekElement(clip.id, asset, srcT))
+          }
+          if (!src && !fastOff) {
+            // Chromium can't decode some codecs at all (HEVC without VAAPI,
+            // ProRes, mpeg4, …): WebCodecs rejects them and a <video> element
+            // renders 0×0 — the element path would export black. Re-encode
+            // once to a cached full-res intermediate (H.264, or VP9+alpha
+            // WebM for alpha sources) and decode that instead: mp4 through
+            // the fast path, webm through the element via a pool override.
+            // The same intermediate serves two more cases the fast path gets
+            // WRONG rather than black: a rotated recording (WebCodecs hands out
+            // the stored, unrotated frames — a phone's portrait clip exported
+            // lying on its side while the preview showed it upright, measured)
+            // and an HDR one (tone-mapped to SDR on the way, electron/hdr.ts).
+            const alt = await intermediateFallback(asset)
+            if (alt) {
+              src = await Mp4FrameSource.open(alt, { signal })
+              pool.setSourceOverride(clip.id, alt.path)
+            }
+          }
+          if (signal.aborted) throw new Error('cancelled')
+          sources.set(clip.id, src)
+          console.info(`[kadr] export decode for ${asset.name}: ` +
+            `${src ? (packed?.has(clip.id) ? 'webcodecs (packed alpha)' : 'webcodecs') : 'element'}`)
+        }
+        if (src) {
+          const s = src
+          // blend only when the source can't fill every project frame (25 fps
+          // footage in a 60 fps project, slow motion); matched or faster
+          // sources stay untouched — no blanket softening
+          // Frame blending composites the successor frame OVER the main one,
+          // which only reproduces lerp(A, B, w) while the layer is opaque: with
+          // per-pixel alpha the two passes stack (0.5 → 0.56 effective alpha,
+          // measured), so alpha sources stay unblended — exactly as they were
+          // before they had a fast decode path at all.
+          const srcRate = asset.hasAlpha
+            ? 1
+            : ((clip.speed || 1) * (asset.fps || fps)) / fps
+          const f = await s.frameAt(srcT).catch(() => null)
+          if (signal.aborted) throw new Error('cancelled')
+          if (f) {
+            frames.set(clip.id, f)
+            const nx = blends && srcRate < 0.999 ? s.next() : null
+            if (nx && nx.timestamp > f.timestamp + 1000) {
+              const w = Math.min(1, Math.max(0, (srcT * 1e6 - f.timestamp) / (nx.timestamp - f.timestamp)))
+              if (w > 0.02) blends!.set(clip.id, { frame: nx, w })
+            }
+            return
+          }
+          logWarn('экспорт', `${asset.name}: быстрый декодер не дал кадр, перехожу на перемотку`)
+          sources.set(clip.id, null)
+          packed?.delete(clip.id)
+          s.close()
+        }
+        const el = pool.get(clip.id, asset)
+        if (!(el instanceof HTMLVideoElement)) throw new Error('неверный тип источника')
+        el.muted = true
+        el.pause()
+        await seekVideo(el, srcT, signal)
+      } catch (err) {
+        if (signal.aborted) throw new Error('cancelled')
+        throw new Error(`Не удалось прочитать ${asset.path} на ${t.toFixed(3)} с — ${(err as Error).message}`)
       }
-    }
-    await Promise.all(waits)
+    }))
   }
 }
 
@@ -742,17 +716,28 @@ const FRAGMENT_RANGE_MARGIN = 0.5
     rendered as separate files rather than one span with the gap in between */
 const FRAGMENT_RANGE_GAP = 10
 
-/**
- * Which stretches of which compositions the edit uses. A clip shows
- * [inPoint, inPoint + duration·speed] of its composition; one that runs past
- * the end loops, and its end then lies beyond the composition — main clamps it
- * to the last frame, so a looping clip gets everything from its inPoint on and
- * the loop span (source end − inPoint) is unchanged. Exported for e2e.
- */
-export function fragmentRenderJobs(clips: Clip[]): { fragmentId: string; range: [number, number]; clips: Clip[] }[] {
+/** The part of a composition used by this export. A range wholly within
+ * any repeat can be trimmed at both ends. Across a wrap keep the whole loop
+ * so one materialized file still has the original cadence. */
+function fragmentWindow(c: Clip, range?: TimeRange) {
+  const from = range ? Math.max(0, range.start - c.start) : 0
+  const to = range ? Math.min(c.duration, range.end - c.start) : c.duration
+  const meta = c.fragmentMeta
+  const duration = meta && meta.fps > 0 ? meta.durationInFrames / meta.fps : 0
+  const entry = sourceTimeAt(c, duration, from)
+  const end = entry + (to - from) * (c.speed || 1)
+  const wraps = duration > 0 && end > duration + 1e-9
+  return {
+    c, from, entry, wraps,
+    a: wraps ? (c.loopStart ?? c.inPoint ?? 0) : entry,
+    b: wraps ? duration : end
+  }
+}
+
+export function fragmentRenderJobs(clips: Clip[], range?: TimeRange): { fragmentId: string; range: [number, number]; clips: Clip[] }[] {
   const byFrag = new Map<string, Clip[]>()
   for (const c of clips) {
-    if (!c.fragmentId) continue
+    if (!c.fragmentId || (range && (c.start >= range.end || c.start + c.duration <= range.start))) continue
     const list = byFrag.get(c.fragmentId) ?? []
     list.push(c)
     byFrag.set(c.fragmentId, list)
@@ -760,7 +745,7 @@ export function fragmentRenderJobs(clips: Clip[]): { fragmentId: string; range: 
   const jobs: { fragmentId: string; range: [number, number]; clips: Clip[] }[] = []
   for (const [fragmentId, list] of byFrag) {
     const spans = list
-      .map((c) => ({ c, a: c.inPoint || 0, b: (c.inPoint || 0) + c.duration * (c.speed || 1) }))
+      .map((c) => fragmentWindow(c, range))
       .sort((x, y) => x.a - y.a)
     let cur: { fragmentId: string; range: [number, number]; clips: Clip[] } | null = null
     for (const s of spans) {
@@ -778,34 +763,40 @@ export function fragmentRenderJobs(clips: Clip[]): { fragmentId: string; range: 
   return jobs
 }
 
-/**
- * Replace every remotion clip with a media clip over a freshly rendered
- * (or cache-hit) fragment file — full resolution and fps, alpha kept for
- * transparent fragments. WYSIWYG: this clone is what gets exported.
- */
+/** Only materialize fragments that can affect the requested picture or
+ * sound. Even an MP3 may need a composition's embedded audio. Preserve
+ * absolute clip times so transitions, gain, masks and motion keep their phase. */
 async function materializeFragments(
   project: Project,
+  range: TimeRange,
+  audioOnly: boolean,
   onProgress: (p: ExportProgress) => void,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean
 ): Promise<Project> {
-  const hasFrags = project.tracks.some((t) => t.clips.some((c) => c.kind === 'remotion'))
-  if (!hasFrags) return project
-  // a parameter slider let go a moment ago may not be in params.json yet
-  await flushParamSaves()
-  // a fragment that moves with the music must hear the edit as it is NOW: a
-  // clip moved or a track changed since the bake would otherwise render against
-  // the old sound. A failed re-bake is reported and the export goes on with the
-  // bake that is there — a dead export would be the worse outcome.
-  try {
-    const n = await refreshStaleBakes(project)
-    if (n) logInfo('экспорт', `звук под фрагментами обновлён перед рендером: ${n}`)
-  } catch (err) {
-    logWarn('экспорт', 'не удалось обновить звук под фрагментом — рендер с прежним', err)
-  }
-  const p = JSON.parse(JSON.stringify(project)) as Project
-  const rendered = new Map<string, string>() // rendered file → assetId
-  const todo = p.tracks.flatMap((t) => t.clips).filter((c) => c.kind === 'remotion' && c.fragmentId)
-  const jobs = fragmentRenderJobs(todo)
+  const todo: Clip[] = []
+  // Copy only objects that will be rewritten. Large waveforms stay shared.
+  const tracks = project.tracks.map((track) => {
+    if (track.muted || track.gain <= 0) return track
+    const clips = track.clips.map((c) => {
+      if (c.kind !== 'remotion' || c.start >= range.end || c.start + c.duration <= range.start) return c
+      const visible = !audioOnly && track.kind === 'video' && track.gain > 0.001
+      const audible = !c.muted && (c.gain?.value !== 0 || c.gain?.keyframes?.length)
+      if (!visible && !audible) return c
+      if (!c.fragmentId) throw new Error(`У клипа ${c.id} нет идентификатора фрагмента`)
+      const copy = { ...c }
+      todo.push(copy)
+      return copy
+    })
+    return { ...track, clips }
+  })
+  if (!todo.length) return project
+  const p = { ...project, tracks, assets: [...project.assets] }
+  const jobs = fragmentRenderJobs(todo, range)
+  await flushParamSaves(new Set(jobs.map(j => j.fragmentId)))
+  if (isCancelled()) throw new Error('cancelled')
+  const n = await refreshStaleBakes(project, new Set(todo.map(c => c.id)))
+  if (n) logInfo('экспорт', `звук под фрагментами обновлён перед рендером: ${n}`)
+  const rendered = new Map<string, string>()
   let done = 0
   const off = window.kadr.onFragmentProgress(({ progress }) => {
     onProgress({ phase: 'fragments', progress: (done + progress) / jobs.length })
@@ -832,8 +823,11 @@ async function materializeFragments(
       for (const clip of job.clips) {
         clip.kind = 'media'
         clip.assetId = assetId
-        // the file begins `start` seconds into the composition
-        clip.inPoint = Math.max(0, clip.inPoint - (start || 0))
+        const w = fragmentWindow(clip, range)
+        // For a deep selection the virtual entry at clip.start can precede
+        // this file. Only times within the selection are ever requested.
+        clip.loopStart = w.wraps ? w.a - (start || 0) : undefined
+        clip.inPoint = (w.wraps ? clip.inPoint ?? 0 : w.entry - w.from * (clip.speed || 1)) - (start || 0)
       }
       done++
     }
@@ -846,7 +840,7 @@ async function materializeFragments(
   const alphaAssets = [...new Set(rendered.values())]
     .map((id) => p.assets.find((a) => a.id === id))
     .filter((a): a is MediaAsset => !!a?.hasAlpha)
-  if (alphaAssets.length) {
+  if (!audioOnly && alphaAssets.length) {
     let n = 0
     const offP = window.kadr.onProxyProgress(({ progress }) => {
       onProgress({ phase: 'fragments', progress: (n + progress) / alphaAssets.length })
@@ -864,32 +858,53 @@ async function materializeFragments(
   return p
 }
 
-function seekVideo(el: HTMLVideoElement, time: number, tolerance = 0.005): Promise<void> {
-  return new Promise((resolve) => {
-    const finish = () => {
-      el.removeEventListener('seeked', finish)
-      el.removeEventListener('error', finish)
+function decodeImage(el: HTMLImageElement, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => finish(new Error('cancelled'))
+    const timer = setTimeout(() => finish(new Error('истекло время загрузки изображения')), 15_000)
+    function finish(err?: Error) {
       clearTimeout(timer)
-      resolve()
+      signal.removeEventListener('abort', abort)
+      if (err) reject(err)
+      else resolve()
     }
-    const timer = setTimeout(finish, 3000)
-    const ready = () => {
-      // skipping a sub-half-frame seek lets sequential frames decode forward
-      if (Math.abs(el.currentTime - time) < tolerance && el.readyState >= 2 && !el.seeking) {
-        finish()
-        return
-      }
-      el.addEventListener('seeked', finish)
-      el.addEventListener('error', finish)
-      el.currentTime = time
+    if (signal.aborted) return abort()
+    signal.addEventListener('abort', abort)
+    el.decode().then(() => finish(), finish)
+  })
+}
+
+function seekVideo(el: HTMLVideoElement, time: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => finish(new Error('cancelled'))
+    const onError = () => finish(new Error(el.error?.message || 'ошибка декодирования видео'))
+    const onFrame = () => {
+      if (el.seeking || el.readyState < 2) return
+      if (!el.videoWidth || !el.videoHeight) return onError()
+      finish()
     }
-    if (el.readyState >= 1) ready()
-    else {
-      const meta = () => {
-        el.removeEventListener('loadedmetadata', meta)
-        ready()
-      }
-      el.addEventListener('loadedmetadata', meta)
+    const seek = () => {
+      el.addEventListener('seeked', onFrame)
+      el.addEventListener('loadeddata', onFrame)
+      if (Math.abs(el.currentTime - time) <= 1e-6) onFrame()
+      else el.currentTime = time
     }
+    const timer = setTimeout(() => finish(new Error('истекло время ожидания кадра')), 15_000)
+    function finish(err?: Error) {
+      el.removeEventListener('loadedmetadata', seek)
+      el.removeEventListener('seeked', onFrame)
+      el.removeEventListener('loadeddata', onFrame)
+      el.removeEventListener('error', onError)
+      signal.removeEventListener('abort', onAbort)
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve()
+    }
+    if (signal.aborted) return onAbort()
+    if (el.error) return onError()
+    signal.addEventListener('abort', onAbort)
+    el.addEventListener('error', onError)
+    if (el.readyState >= 1) seek()
+    else el.addEventListener('loadedmetadata', seek, { once: true })
   })
 }

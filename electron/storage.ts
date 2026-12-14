@@ -1,6 +1,6 @@
-import { app, ipcMain } from 'electron'
+import { app, ipcMain, shell } from 'electron'
 import { promises as fs, statfsSync } from 'fs'
-import { join, basename, resolve, sep } from 'path'
+import { join, basename, resolve, sep, dirname } from 'path'
 import { mediaCacheKey, proxySuffix, decodedSuffix } from './cacheKeys'
 import type {
   StorageScan, StorageGroup, StorageGroupId, StorageProject, StoragePruneRequest,
@@ -55,19 +55,36 @@ interface Known {
   runDirs: string[]
 }
 
-async function readProjectFile(path: string): Promise<Known | null> {
+// Scanning the storage and voice dialogs can otherwise parse hundreds of
+// MB of waveforms repeatedly on Electron's event loop. Retain only paths and
+// ids. Always re-read the project before moving or removing any files.
+const references = new Map<string, { stamp: string; known: Known }>()
+async function readProjectFile(path: string, fresh: boolean): Promise<Known | null> {
   try {
+    const stat = await fs.stat(path, { bigint: true })
+    if (!stat.isFile()) return null
+    const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/')
+    const prior = references.get(path)
+    if (!fresh && prior?.stamp === stamp) return prior.known
     const p = JSON.parse(await fs.readFile(path, 'utf8'))
-    return {
+    const known: Known = {
       id: path,
       name: p.name || basename(path),
       path,
-      assets: (p.assets ?? []).map((a: { path?: string }) => a.path).filter(Boolean),
+      assets: [
+        ...(p.assets ?? []), ...(p.texts ?? []),
+        ...(p.voiceRuns ?? []).map((r: { scriptPath?: string }) => ({ path: r.scriptPath }))
+      ].map(a => a.path).filter(Boolean),
       fragmentIds: (p.tracks ?? []).flatMap((t: { clips?: { fragmentId?: string }[] }) =>
         (t.clips ?? []).map((c) => c.fragmentId).filter(Boolean)),
       runDirs: (p.voiceRuns ?? []).map((r: { runDir?: string }) => r.runDir).filter(Boolean)
     }
+    references.delete(path)
+    if (references.size >= 400) references.delete(references.keys().next().value!)
+    references.set(path, { stamp, known })
+    return known
   } catch {
+    references.delete(path)
     return null   // moved, deleted, or not a project — simply unknown to us
   }
 }
@@ -111,12 +128,16 @@ const inside = (dir: string, path: string) => {
 
 async function entriesOf(dir: string): Promise<{ path: string; name: string; size: number; mtime: number }[]> {
   let names: string[]
-  try { names = await fs.readdir(dir) } catch { return [] }
+  try {
+    if ((await fs.lstat(dir)).isSymbolicLink()) return []
+    names = await fs.readdir(dir)
+  } catch { return [] }
   const out = []
   for (const name of names) {
     const path = join(dir, name)
     try {
-      const st = await fs.stat(path)
+      const st = await fs.lstat(path)
+      if (st.isSymbolicLink()) continue
       // a run is a directory of its own; everything else is a file
       out.push({ path, name, size: st.isDirectory() ? await dirSize(path) : st.size, mtime: st.mtimeMs })
     } catch { /* vanished while we looked */ }
@@ -130,7 +151,7 @@ async function dirSize(dir: string): Promise<number> {
   try { names = await fs.readdir(dir) } catch { return 0 }
   for (const n of names) {
     try {
-      const st = await fs.stat(join(dir, n))
+      const st = await fs.lstat(join(dir, n))
       total += st.isDirectory() ? await dirSize(join(dir, n)) : st.size
     } catch { /* gone */ }
   }
@@ -154,7 +175,7 @@ function ownersOf(
       // fragment renders are named "<fragmentId>-<hash>-q2[-a][-r<f0>-<f1>].<ext>"
       mine = k.fragmentIds.some((id) => entry.name.startsWith(id + '-'))
     } else if (def.match === 'path') {
-      mine = k.assets.some((a) => a === entry.path || inside(entry.path, a)) ||
+      mine = k.assets.some((a) => resolve(a) === resolve(entry.path) || inside(entry.path, a)) ||
              k.runDirs.some((r) => resolve(r) === resolve(entry.path))
     }
     if (mine) out.push(k.id)
@@ -162,7 +183,7 @@ function ownersOf(
   return out
 }
 
-async function collect(projects: string[], open: StorageProject | null): Promise<Known[]> {
+async function collect(projects: string[], open: StorageProject | null, fresh = false): Promise<Known[]> {
   const known: Known[] = []
   if (open) {
     known.push({
@@ -171,12 +192,30 @@ async function collect(projects: string[], open: StorageProject | null): Promise
       assets: open.assets, fragmentIds: open.fragmentIds, runDirs: open.runDirs
     })
   }
-  for (const p of projects) {
-    if (open?.path && resolve(open.path) === resolve(p)) continue   // already have it, fresher
-    const k = await readProjectFile(p)
-    if (k) known.push(k)
+  // A deletion may still be undone, or discarded by reopening the saved
+  // project. Union both versions and the recovery copy under one owner.
+  const paths = new Set(projects.map(p => resolve(p)))
+  if (open?.path) paths.add(resolve(open.path))
+  for (const p of paths) {
+    const id = open?.path && resolve(open.path) === p ? open.path : p
+    const autosave = join(dirname(p), basename(p, '.kadr') + '.autosave.kadr')
+    for (const path of [p, autosave]) {
+      const k = await readProjectFile(path, fresh)
+      if (!k) continue
+      const current = known.find(x => x.id === id)
+      if (!current) known.push({ ...k, id, path: p })
+      else {
+        for (const field of ['assets', 'fragmentIds', 'runDirs'] as const) {
+          current[field] = [...new Set([...current[field], ...k[field]])]
+        }
+      }
+    }
   }
   return known
+}
+
+export async function savedProjectSources(projects: string[], fresh = false) {
+  return (await collect(projects, null, fresh)).flatMap(k => k.assets)
 }
 
 async function scan(projects: string[], open: StorageProject | null): Promise<StorageScan> {
@@ -190,6 +229,7 @@ async function scan(projects: string[], open: StorageProject | null): Promise<St
     const dir = def.dir()
     const entries = await entriesOf(dir)
     const byProject: Record<string, { files: number; bytes: number }> = {}
+    const names: string[] = []
     let staleFiles = 0
     let staleBytes = 0
     let bytes = 0
@@ -197,6 +237,7 @@ async function scan(projects: string[], open: StorageProject | null): Promise<St
       bytes += e.size
       const owners = ownersOf(def, e, known, keys)
       if (owners.length === 0) {
+        if (!def.rebuildable) names.push(e.name)
         staleFiles++
         staleBytes += e.size
       }
@@ -213,7 +254,7 @@ async function scan(projects: string[], open: StorageProject | null): Promise<St
       attributed: def.match !== 'none',
       files: entries.length,
       bytes,
-      stale: { files: staleFiles, bytes: staleBytes },
+      stale: { files: staleFiles, bytes: staleBytes, names: def.rebuildable ? undefined : names },
       byProject: Object.entries(byProject)
         .map(([id, v]) => ({ id, name: label.get(id) ?? id, ...v }))
         .sort((a, b) => b.bytes - a.bytes)
@@ -243,9 +284,14 @@ async function scan(projects: string[], open: StorageProject | null): Promise<St
 async function prune(req: StoragePruneRequest): Promise<StoragePruneResult> {
   const def = GROUPS.find((g) => g.id === req.group)
   if (!def) return { removed: 0, bytes: 0, error: 'unknown group' }
-  const known = await collect(req.projects ?? [], req.open ?? null)
+  if (!['stale', 'project', 'all'].includes(req.scope)) {
+    return { removed: 0, bytes: 0, error: 'unknown scope' }
+  }
+  const known = await collect(req.projects ?? [], req.open ?? null, !req.dryRun && req.confirm === true)
   const keys = new Map<string, Set<string>>()
-  for (const k of known) keys.set(k.id, await keysOf(k))
+  if (def.match === 'key') {
+    for (const k of known) keys.set(k.id, await keysOf(k))
+  }
 
   const dir = def.dir()
   const entries = await entriesOf(dir)
@@ -266,19 +312,24 @@ async function prune(req: StoragePruneRequest): Promise<StoragePruneResult> {
   // Fail towards keeping the files. A request that does not SAY delete does
   // not delete — including one from a caller newer than this handler, whose
   // extra flags mean nothing here.
-  if (req.dryRun || !req.confirm) return wouldTake
+  if (req.dryRun || req.confirm !== true) return wouldTake
+  if (!def.rebuildable && (!only || !req.open)) {
+    return { removed: 0, bytes: 0, error: 'Сначала обнови список файлов и подтверди перенос в корзину' }
+  }
+  let failed = 0
 
   let removed = 0
   let bytes = 0
   for (const e of doomed) {
     if (!inside(dir, e.path)) continue   // belt and braces: never outside the group
     try {
-      await fs.rm(e.path, { recursive: true, force: true })
+      if (def.rebuildable) await fs.rm(e.path, { recursive: true, force: true })
+      else await shell.trashItem(e.path)
       removed++
       bytes += e.size
-    } catch { /* in use, or gone already */ }
+    } catch { failed++ }
   }
-  return { removed, bytes }
+  return failed ? { removed, bytes, error: `Не удалось убрать файлов: ${failed}` } : { removed, bytes }
 }
 
 export function registerStorageIpc() {

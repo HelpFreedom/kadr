@@ -183,6 +183,7 @@ function startBridge(
         return
       }
       let body = ''
+      req.setEncoding('utf8')
       req.on('data', (c) => { body += c })
       req.on('end', async () => {
         try {

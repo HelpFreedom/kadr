@@ -21,7 +21,8 @@ import { useEditor, findClip } from '@/state/store'
 import { sampleCurve } from '@shared/audioAnalysis'
 import type { AudioAnalysisResult, AudioSegment, Clip, Project } from '@shared/types'
 import { collectRangeAudio } from './subtitles'
-import { logInfo, logWarn } from './log'
+import { logInfo } from './log'
+import { activity } from './autosave'
 
 /** default beat pulse decay in audio.ts, seconds */
 export const BEAT_DECAY = 0.15
@@ -67,21 +68,25 @@ export function bakePlan(project: Project, clip: Clip, source = 'mix'): BakePlan
   const fps = clip.fragmentMeta.fps || 60
   const frames = Math.max(1, Math.round(clip.fragmentMeta.durationInFrames || 1))
   const speed = clip.speed || 1
-  const t0 = clip.start - (clip.inPoint || 0) / speed
+  // Preserve the same plan after a split with a fractional speed.
+  const t0 = +(clip.start - (clip.inPoint || 0) / speed).toFixed(9)
   const step = 1 / (fps * speed)
   const end = t0 + frames * step
   const range = { start: Math.max(0, t0 - BAKE_CONTEXT), end: end + BAKE_CONTEXT }
   const filter = source === 'mix' ? undefined : { trackIds: [source] }
   const segments = range.end > range.start ? collectRangeAudio(project, range.start, range.end, filter) : []
-  const audible = end > Math.max(0, t0) &&
-    collectRangeAudio(project, Math.max(0, t0), end, filter).length > 0
+  const audible = end > Math.max(0, t0) && segments.some((s) =>
+    s.start + range.start < end && s.start + range.start + s.duration / s.speed > t0)
   // the song's map on the timeline (bars, sections, pauses) is baked too: a new
   // analysis there makes the bake stale
   const music = (project.markers ?? [])
     .filter((m) => (m.kind === 'beat' || m.kind === 'section' || m.kind === 'pause') &&
       (m.end ?? m.time) >= t0 - 1 && m.time <= end + 1)
-    .map((m) => [m.kind, +m.time.toFixed(4), m.end ?? 0, m.bar ?? 0, m.beatInBar ?? 0, m.section ?? ''])
-  const hash = fnv(JSON.stringify({ fps, frames, t0: +t0.toFixed(6), speed, source, segments, music }))
+    .map((m) => [m.kind, +m.time.toFixed(4), m.end ?? 0, m.bar ?? 0, m.beatInBar ?? 0, m.section ?? '',
+      m.strength, m.strong, m.energy])
+  // Bar/section analysis also listens beyond the short level window.
+  const wide = audible ? collectRangeAudio(project, Math.max(0, t0 - STRUCTURE_CONTEXT), end + STRUCTURE_CONTEXT, filter) : []
+  const hash = fnv(JSON.stringify({ fps, frames, t0, speed, source, segments, music, wide }))
   return { fps, frames, t0, step, range, segments, audible, source, hash }
 }
 
@@ -103,10 +108,18 @@ export interface MusicMap {
 
 export type BakeState = 'none' | 'fresh' | 'stale'
 
+// Project undo rolls back the saved clip hash, not the files beside the
+// composition. Keep the last observed file hash outside the undo stack.
+const written = new Map<string, string | null>()
+useEditor.subscribe((s, prev) => {
+  if (s.projectSession !== prev.projectSession) written.clear()
+})
+
 export function bakeState(project: Project, clip: Clip): BakeState {
   if (!clip.audioBake) return 'none'
+  const hash = clip.fragmentId && written.has(clip.fragmentId) ? written.get(clip.fragmentId) : clip.audioBake.hash
   const plan = bakePlan(project, clip, clip.audioBake.source)
-  return plan && plan.hash === clip.audioBake.hash ? 'fresh' : 'stale'
+  return plan && plan.hash === hash ? 'fresh' : 'stale'
 }
 
 /** The generated reader. Kept free of project data so it never needs regenerating. */
@@ -409,14 +422,35 @@ export interface BakeResult {
  * snapshot it is rendering.
  */
 export async function bakeClip(project: Project, clipId: string, source = 'mix'): Promise<BakeResult> {
+  if (activity.switching) throw new Error('Дождитесь завершения смены проекта')
+  const session = useEditor.getState().projectSession
   const found = findClip(project, clipId)
   if (!found) throw new Error('клип не найден')
   const clip = found.clip
   if (clip.kind !== 'remotion' || !clip.fragmentId) throw new Error('реакция на звук — только для фрагментов (Remotion)')
   if (source !== 'mix' && !project.tracks.some((t) => t.id === source)) throw new Error('дорожка-источник не найдена')
+  const fid = clip.fragmentId
+  if (baking.has(fid)) throw new Error(`Фрагмент ${fid} уже обновляет реакцию на звук`)
+  baking.add(fid)
+  try {
+    return await writeBake(project, clip, fid, source, session)
+  } finally {
+    baking.delete(fid)
+  }
+}
+
+const baking = new Set<string>()
+export const isBakingAudio = () => baking.size > 0
+function checkSession(session: number) {
+  if (useEditor.getState().projectSession !== session) throw new Error('Проект сменился во время анализа звука')
+}
+
+async function writeBake(project: Project, clip: Clip, fid: string, source: string, session: number): Promise<BakeResult> {
+  const clipId = clip.id
   const plan = bakePlan(project, clip, source)!
   const duration = Math.max(0.05, plan.range.end - plan.range.start)
   const analysis = await window.kadr.audioAnalyze({ audioSegments: plan.segments, duration })
+  checkSession(session)
   // bars and sections: the timeline's own analysis if it covers the clip,
   // else the music around it, analysed wide enough to find them
   let wide: { analysis: AudioAnalysisResult; start: number } | null = null
@@ -427,16 +461,18 @@ export async function bakeClip(project: Project, clipId: string, source = 'mix')
     const end = plan.t0 + plan.frames * plan.step + STRUCTURE_CONTEXT
     const segs = collectRangeAudio(project, start, end, filter)
     if (segs.length) wide = { analysis: await window.kadr.audioAnalyze({ audioSegments: segs, duration: end - start }), start }
+    checkSession(session)
   }
   const json = audioJson(plan, analysis, clip, musicMap(project, plan, clip, wide))
-  const files = [
-    await window.kadr.fragmentWriteFile(clip.fragmentId, 'audio.json', JSON.stringify(json)),
-    await window.kadr.fragmentWriteFile(clip.fragmentId, 'audio.ts', AUDIO_TS)
-  ]
+  const reader = await window.kadr.fragmentWriteFile(fid, 'audio.ts', AUDIO_TS)
+  checkSession(session)
+  const data = await window.kadr.fragmentWriteFile(fid, 'audio.json', JSON.stringify({ ...json, inputHash: plan.hash }))
+  checkSession(session)
+  written.set(fid, plan.hash)
   // record on the LIVE clip (the exporter's snapshot is a copy); no undo entry —
   // the files on disk are not part of the undo stack either
   const live = findClip(useEditor.getState().project, clipId)
-  if (live) {
+  if (live?.clip.fragmentId === fid) {
     useEditor.setState((s) => {
       const p = { ...s.project }
       p.tracks = p.tracks.map((t) => (t.clips.some((c) => c.id === clipId)
@@ -449,8 +485,8 @@ export async function bakeClip(project: Project, clipId: string, source = 'mix')
   logInfo('звук→фрагмент', `${clip.fragmentId}: ${json.frames} кадров, ${json.beats.length} битов, ${analysis.tempo.toFixed(1)} BPM`)
   return {
     clipId,
-    fragmentId: clip.fragmentId,
-    files,
+    fragmentId: fid,
+    files: [data, reader],
     frames: json.frames,
     bpm: analysis.tempo,
     beats: json.beats.length,
@@ -460,28 +496,43 @@ export async function bakeClip(project: Project, clipId: string, source = 'mix')
 
 /** Bake the live clip (UI / scripts). */
 export function bakeAudio(clipId: string, opts: { source?: string } = {}): Promise<BakeResult> {
+  if (activity.exporting) return Promise.reject(new Error('Дождитесь завершения экспорта перед обновлением реакции на звук'))
   const p = useEditor.getState().project
   const clip = findClip(p, clipId)?.clip
   return bakeClip(p, clipId, opts.source ?? clip?.audioBake?.source ?? 'mix')
 }
 
 /**
- * Before an export: re-bake every fragment whose bake no longer matches what
- * is under it, so the render hears the edit as it is now. A fragment used by
- * several clips at different places cannot be right for all of them — that is
- * reported and left alone.
+ * A fragment has one audio.json on disk. Check that file even if the clip's
+ * own saved hash agrees (undo, opening another copy, deleted files). Split
+ * clips sharing a plan need only one write. A different plan for the same
+ * imported file would silently use the wrong music in one of the clips.
  */
-export async function refreshStaleBakes(project: Project): Promise<number> {
-  const clips = project.tracks.flatMap((t) => t.clips).filter((c) => c.kind === 'remotion' && c.fragmentId)
+export async function refreshStaleBakes(project: Project, needed?: ReadonlySet<string>): Promise<number> {
+  if (activity.switching) throw new Error('Дождитесь завершения смены проекта')
+  const session = useEditor.getState().projectSession
+  const groups = new Map<string, Map<string, Clip>>()
+  for (const track of project.tracks) for (const clip of track.clips) {
+    if (clip.kind !== 'remotion' || !clip.fragmentId || !clip.audioBake || (needed && !needed.has(clip.id))) continue
+    const plan = bakePlan(project, clip, clip.audioBake.source)
+    if (!plan) throw new Error(`Не удалось определить длительность фрагмента ${clip.fragmentId}`)
+    const plans = groups.get(clip.fragmentId) ?? new Map<string, Clip>()
+    plans.set(plan.hash, clip)
+    groups.set(clip.fragmentId, plans)
+  }
   let n = 0
-  for (const clip of clips) {
-    if (!clip.audioBake || bakeState(project, clip) !== 'stale') continue
-    const users = clips.filter((c) => c.fragmentId === clip.fragmentId)
-    if (users.length > 1) {
-      logWarn('звук→фрагмент', `фрагмент ${clip.fragmentId} стоит на таймлайне ${users.length} раза — звук запечён для одного места, обновите вручную`)
-      continue
+  for (const [fid, plans] of groups) {
+    if (baking.has(fid)) throw new Error(`Дождитесь обновления реакции на звук для ${fid}`)
+    const hash = await window.kadr.fragmentAudioHash(fid, plans.size > 1)
+    checkSession(session)
+    if (plans.size > 1) {
+      if (hash === 'unused') continue
+      throw new Error(`У нескольких клипов фрагмента ${fid} разные звуковые данные. Создайте отдельный фрагмент для каждого варианта или экспортируйте участки по очереди.`)
     }
-    await bakeClip(project, clip.id, clip.audioBake.source)
+    written.set(fid, hash)
+    const [target, clip] = [...plans][0]
+    if (hash === target) continue
+    await bakeClip(project, clip.id, clip.audioBake!.source)
     n++
   }
   return n

@@ -4,6 +4,7 @@
 // capture windows in main, stores their latest frames for drawClipLayer and
 // keeps the captured players synced to the editor clock.
 import type { Anim, Clip, Project, Track } from '@shared/types'
+import { sourceTimeAt } from '@shared/clipTime'
 import { useEditor } from '@/state/store'
 import { evalAnim } from './anim'
 import { fadeFactor, overlapFades } from './player'
@@ -19,7 +20,9 @@ export interface CaptureFrame {
 }
 
 const frames = new Map<string, CaptureFrame>()
-const active = new Map<string, { clipId: string }>()
+// A composition is shared code, each clip has its own time and playback state.
+const active = new Map<string, { clipId: string; fragmentId: string }>()
+const captureId = (clipId: string) => useEditor.getState().projectSession + ':' + clipId
 // GLOBALLY monotonic paint counter. A per-fragment counter reset on every
 // capture restart: a restarted capture's first frame carried version 1 —
 // the SAME number the GL texture cache remembered from the previous session
@@ -27,8 +30,8 @@ const active = new Map<string, { clipId: string }>()
 // the stale texture (the reported «snapshot shows the previous frame» bug).
 let paintSeq = 0
 
-export function getCaptureFrame(fragmentId: string): CaptureFrame | null {
-  return frames.get(fragmentId) ?? null
+export function getCaptureFrame(clipId: string): CaptureFrame | null {
+  return frames.get(captureId(clipId)) ?? null
 }
 
 // Frame snapshots need FULL WYSIWYG: iframe-overlay fragments are DOM, not
@@ -61,10 +64,10 @@ function captureSize(clip: Clip | undefined, p: Project): [number, number] {
   return [cw, Math.round(cw * (mh / mw))]
 }
 
-/** Every fragment wanted at time t is captured and has frames on hand. */
+/** Every visible fragment at time t is captured and has frames on hand. */
 export function captureReady(project: Project, t: number): boolean {
-  for (const id of wanted(project, t).keys()) {
-    if (!frames.has(id)) return false
+  for (const [id, { clip }] of wanted(project, t)) {
+    if (clip.start <= t && t < clip.start + clip.duration && !frames.has(id)) return false
   }
   return true
 }
@@ -74,8 +77,8 @@ export function captureReady(project: Project, t: number): boolean {
 export function captureTargets(
   project: Project,
   t: number
-): { fragmentId: string; expectedFrame: number }[] {
-  const out: { fragmentId: string; expectedFrame: number }[] = []
+): { captureId: string; expectedFrame: number }[] {
+  const out: { captureId: string; expectedFrame: number }[] = []
   for (const [id, { clip }] of wanted(project, t)) {
     const rel = t - clip.start
     // only what is on screen at t matters to the picture; a capture kept
@@ -83,7 +86,7 @@ export function captureTargets(
     // old formula expected one past it — a frame no player can show, so the
     // snapshot waited out its whole deadline (measured: 24 s at a cut)
     if (rel < 0 || rel >= clip.duration) continue
-    out.push({ fragmentId: id, expectedFrame: fragmentFrameAt(clip, rel) })
+    out.push({ captureId: id, expectedFrame: fragmentFrameAt(clip, rel) })
   }
   return out
 }
@@ -92,14 +95,16 @@ export function captureTargets(
     within the composition (a clip may run longer than its source). */
 export function fragmentFrameAt(clip: Clip, rel: number): number {
   const fps = clip.fragmentMeta?.fps ?? 60
-  const f = Math.round((Math.max(0, Math.min(clip.duration, rel)) * (clip.speed || 1) + clip.inPoint) * fps)
-  const last = (clip.fragmentMeta?.durationInFrames ?? Infinity) - 1
-  return Math.max(0, Math.min(last, f))
+  const count = clip.fragmentMeta?.durationInFrames
+  const t = Math.max(0, Math.min(clip.duration, rel))
+  const source = sourceTimeAt(clip, count ? count / fps : 0, t)
+  // As in the export decoder, choose the frame covering this time.
+  return Math.max(0, Math.min((count ?? Infinity) - 1, Math.floor(source * fps + 1e-6)))
 }
 
 /** Monotonic paint counter of a captured fragment (0 = nothing yet). */
-export function captureVersion(fragmentId: string): number {
-  return frames.get(fragmentId)?.version ?? 0
+export function captureVersion(captureId: string): number {
+  return frames.get(captureId)?.version ?? 0
 }
 
 /** Push a sync to every capture right now (skips the 120 ms debounce). */
@@ -161,20 +166,20 @@ function wanted(project: Project, t: number): Map<string, { clip: Clip; track: T
       if (clip.kind !== 'remotion' || !clip.fragmentId) continue
       if (t < clip.start - 2 || t >= clip.start + clip.duration + 0.75) continue
       if (!forceAll && !fragmentNeedsCapture(track, clip, project)) continue
-      out.set(clip.fragmentId, { clip, track })
+      out.set(captureId(clip.id), { clip, track })
     }
   }
   return out
 }
 
 /** True when this clip is being shown through pixel capture. */
-export function isCaptured(fragmentId: string): boolean {
-  return active.has(fragmentId) && frames.has(fragmentId)
+export function isCaptured(clipId: string): boolean {
+  return active.has(captureId(clipId)) && frames.has(captureId(clipId))
 }
 
 /** Capture is on for the clip (frames may still be on their way). */
-export function captureRequested(fragmentId: string): boolean {
-  return active.has(fragmentId)
+export function captureRequested(clipId: string): boolean {
+  return active.has(captureId(clipId))
 }
 
 export function wireFragmentCapture() {
@@ -191,7 +196,7 @@ export function wireFragmentCapture() {
     })
   })
 
-  const syncOne = (fragmentId: string, clip: Clip, track: Track) => {
+  const syncOne = (captureId: string, clip: Clip, track: Track) => {
     const s = useEditor.getState()
     const rel = s.playhead - clip.start
     const inside = rel >= 0 && rel < clip.duration
@@ -199,7 +204,7 @@ export function wireFragmentCapture() {
       ? 0
       : Math.min(1, evalAnim(clip.gain, Math.max(0, rel)) * track.gain *
           fadeFactor(clip, Math.max(0, rel), overlapFades(track, clip)))
-    window.kadr.fragmentCaptureSync(fragmentId, {
+    window.kadr.fragmentCaptureSync(captureId, {
       kadr: true,
       type: 'sync',
       frame: fragmentFrameAt(clip, rel),
@@ -208,15 +213,17 @@ export function wireFragmentCapture() {
     })
     // a capture window has no parent to say 'ready' to, so the parameters
     // ride along with every sync (the page ignores a repeat)
-    postParams(fragmentId)
+    postParams(captureId)
   }
-  const postParams = (fragmentId: string) => {
-    window.kadr.fragmentCaptureSync(fragmentId, {
+  const postParams = (id: string) => {
+    const fragmentId = active.get(id)?.fragmentId
+    if (!fragmentId) return
+    window.kadr.fragmentCaptureSync(id, {
       kadr: true, type: 'params', values: useFragmentParams.getState().live[fragmentId] ?? {}
     })
   }
   useFragmentParams.subscribe((st, prev) => {
-    for (const id of active.keys()) if (st.live[id] !== prev.live[id]) postParams(id)
+    for (const [id, { fragmentId }] of active) if (st.live[fragmentId] !== prev.live[fragmentId]) postParams(id)
   })
 
   // One pass at a time. Passes used to overlap (a store change and the
@@ -229,7 +236,7 @@ export function wireFragmentCapture() {
     const s = useEditor.getState()
     const want = wanted(s.project, s.playhead)
     for (const id of [...active.keys()]) {
-      if (!want.has(id)) {
+      if (want.get(id)?.clip.fragmentId !== active.get(id)?.fragmentId) {
         active.delete(id)
         frames.delete(id)
         void window.kadr.fragmentCaptureStop(id)
@@ -237,14 +244,19 @@ export function wireFragmentCapture() {
     }
     // windows already running first: a cold start below can take seconds
     for (const [id, { clip, track }] of want) if (active.has(id)) syncOne(id, clip, track)
-    for (const [id, { clip }] of want) {
+    const priority = (c: Clip) => Number(s.playhead < c.start || s.playhead >= c.start + c.duration)
+    for (const [id, { clip }] of [...want].sort((a, b) => priority(a[1].clip) - priority(b[1].clip))) {
       if (active.has(id)) continue
-      active.set(id, { clipId: clip.id })
+      active.set(id, { clipId: clip.id, fragmentId: clip.fragmentId! })
       try {
         const url = await ensureFragmentServer()
+        if (s.projectSession !== useEditor.getState().projectSession) {
+          active.delete(id)
+          continue
+        }
         const [cw, ch] = captureSize(clip, s.project)
         await window.kadr.fragmentCaptureStart(
-          id, `${url}/?comp=${encodeURIComponent(id)}`, cw, ch, clip.fragmentMeta?.fps ?? 60
+          id, `${url}/?comp=${encodeURIComponent(clip.fragmentId!)}`, cw, ch, clip.fragmentMeta?.fps ?? 60
         )
       } catch {
         active.delete(id)

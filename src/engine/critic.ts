@@ -15,7 +15,7 @@ import { create } from 'zustand'
 import type { Clip, FragmentInspect } from '@shared/types'
 import type { CriticChain } from '@shared/critic'
 import { useEditor, projectDuration } from '@/state/store'
-import { toTimeline } from './checks'
+import { visibleSpans } from './checks'
 import { loadSoundLibrary } from './sounds'
 import { tipSpans } from './timelineMath'
 
@@ -127,18 +127,13 @@ export async function criticPlan(opts: {
     }
     const ins = inspects.get(fid)!
     if (!ins.ok) continue
-    for (const e of ins.events) {
-      const t = toTimeline(c, e.t)
-      if (t === null || !inRange(t)) continue
+    for (const e of ins.events) for (const { start: t } of visibleSpans(c, e.t, e.t, undefined, from, last + f1)) {
       events.push({ t, kind: e.kind, label: e.label, sound: null })
       if (opts.mode === 'review' && e.kind === 'big') add(t + 0.1, `событие${e.label ? ` «${e.label}»` : ''}`, 2)
     }
     if (opts.mode !== 'review') continue
-    for (const tx of ins.texts) {
-      const a = toTimeline(c, tx.from)
-      const b = toTimeline(c, tx.to)
-      if (a === null || b === null) continue
-      add((a + b) / 2, `надпись «${tx.text.slice(0, 40)}»`, 2)
+    for (const tx of ins.texts) for (const s of visibleSpans(c, tx.from, tx.to, undefined, from, last + f1)) {
+      add(Math.min(last, (s.start + s.end) / 2), `надпись «${tx.text.slice(0, 40)}»`, 2)
     }
   }
 
@@ -194,9 +189,10 @@ export async function criticPlan(opts: {
       if (!asset) continue
       const hit = hits.get(asset.path)
       if (hit === undefined && asset.duration > 3) continue // a music bed or a voice, not an effect
-      const t = c.start + ((hit ?? 0) - (c.inPoint || 0)) / (c.speed || 1)
-      if (t < from - SYNC_WINDOW || t > last + SYNC_WINDOW) continue
-      sounds.push({ t, name: asset.name, hitKnown: hit !== undefined })
+      const point = hit ?? c.inPoint
+      for (const s of visibleSpans(c, point, point, asset.duration, from - SYNC_WINDOW, last + SYNC_WINDOW)) {
+        sounds.push({ t: s.start, name: asset.name, hitKnown: hit !== undefined })
+      }
     }
   }
   sounds.sort((a, b) => a.t - b.t)

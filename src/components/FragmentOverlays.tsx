@@ -64,6 +64,7 @@ export function FragmentOverlays({ canvas }: { canvas: React.RefObject<HTMLCanva
   // CHANGES matter: selecting a string key re-renders this component when an
   // iframe comes or goes, not on every frame of playback (the frames
   // themselves follow the clock through a store subscription, below).
+  const session = useEditor(s => s.projectSession)
   const nearKey = useEditor((s) => nearClips(s.project, s.playhead).map((n) => `${n.key}:${n.clip.id}`).join(','))
   if (!anyFragments) return null
   // keep iframes mounted a bit around the clip so entry is seamless;
@@ -83,7 +84,7 @@ export function FragmentOverlays({ canvas }: { canvas: React.RefObject<HTMLCanva
           style={{ left: rect.left, top: rect.top, width: rect.w, height: rect.h }}
         >
           {near.map(({ clip, track, key }) => (
-            <FragmentFrame key={key} clip={clip} track={track} url={url} rect={rect} />
+            <FragmentFrame key={session + ':' + key} clip={clip} track={track} url={url} rect={rect} />
           ))}
         </div>
       )}

@@ -3,7 +3,8 @@ import { masterLimiterChain } from '@shared/audioMaster'
 import { execFile, spawn, ChildProcess } from 'child_process'
 import { promisify } from 'util'
 import { promises as fsp } from 'fs'
-import { join, basename } from 'path'
+import { join, basename, dirname, extname, resolve } from 'path'
+import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import type { ProbeResult, ExportJob, ExportProgress, WaveformData, AudioSegment } from '@shared/types'
 import { rawEncodeArgs } from '@shared/rawEncode'
@@ -463,7 +464,7 @@ export async function makeReversed(
   start: number,
   dur: number,
   out: string,
-  info: { kind: string; hasAudio: boolean; width: number; height: number; fps: number },
+  info: { kind: string; hasAudio: boolean; width: number; height: number; fps: number; hasAlpha?: boolean; codec?: string },
   tmpDir: string,
   onProgress?: (p: number) => void
 ): Promise<void> {
@@ -485,15 +486,18 @@ export async function makeReversed(
     const chunkSec = Math.max(0.5, Math.min(6, Math.floor(500e6 / frameBytes) / fps))
     const n = Math.max(1, Math.ceil(dur / chunkSec - 1e-6))
     const chunks: string[] = []
+    const alpha = !!info.hasAlpha
+    const encode = alpha
+      ? ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-crf', '12', '-b:v', '0', '-cpu-used', '4', '-row-mt', '1']
+      : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p']
+    const mux = ['-c', 'copy', ...(alpha ? [] : ['-movflags', '+faststart']), out]
     for (let i = 0; i < n; i++) {
       const cs = start + i * chunkSec
       const cd = Math.min(chunkSec, start + dur - cs)
-      const file = join(tmpDir, `c${i}.mp4`)
+      const file = join(tmpDir, `c${i}.${alpha ? 'webm' : 'mp4'}`)
       await run([
-        '-ss', cs.toFixed(3), '-t', cd.toFixed(3), '-i', src,
-        '-vf', 'reverse', '-an',
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p',
-        file
+        '-ss', cs.toFixed(3), '-t', cd.toFixed(3), ...(alpha ? alphaInputArgs(info.codec) : []), '-i', src,
+        '-vf', 'reverse', '-an', ...encode, file
       ])
       chunks.push(file)
       onProgress?.(((i + 1) / n) * 0.92) // the concat+audio tail is quick
@@ -501,14 +505,13 @@ export async function makeReversed(
     const list = join(tmpDir, 'list.txt')
     await fsp.writeFile(list, chunks.reverse().map((f) => `file '${f}'`).join('\n'))
     if (info.hasAudio) {
-      const ra = join(tmpDir, 'a.m4a')
-      await run([...range, '-vn', '-af', 'areverse', '-c:a', 'aac', '-b:a', '192k', ra])
+      const ra = join(tmpDir, alpha ? 'a.opus' : 'a.m4a')
+      await run([...range, '-vn', '-af', 'areverse', '-c:a', alpha ? 'libopus' : 'aac', '-b:a', '192k', ra])
       await run([
-        '-f', 'concat', '-safe', '0', '-i', list, '-i', ra,
-        '-c', 'copy', '-movflags', '+faststart', out
+        '-f', 'concat', '-safe', '0', '-i', list, '-i', ra, ...mux
       ])
     } else {
-      await run(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', out])
+      await run(['-f', 'concat', '-safe', '0', '-i', list, ...mux])
     }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* best effort */ })
@@ -728,6 +731,19 @@ function segmentChain(s: AudioSegment): string[] {
   const speed = s.speed || 1
   const outDur = s.duration / speed // timeline-domain length after atempo
   const curve = s.gainCurve?.length ? s.gainCurve : null
+  // afade accepts sample indices in the stream time base. Temporarily
+  // restore the original clip clock so a range or a loop does not restart
+  // the envelope. Shift both windows together if the tail starts before 0.
+  const fades: string[] = []
+  if (s.fadeIn > 0.001 || s.fadeOut > 0.001) {
+    const frames = (t: number) => Math.round(t * MIX_RATE)
+    const tail = frames(s.clipDuration ?? outDur) - frames(s.fadeOut)
+    const shift = Math.max(0, -tail)
+    fades.push(`asettb=1/${MIX_RATE}`, `asetpts=N+${frames(s.clipOffset ?? 0) + shift}`)
+    if (s.fadeIn > 0.001) fades.push(`afade=t=in:ss=${shift}:ns=${frames(s.fadeIn)}`)
+    if (s.fadeOut > 0.001) fades.push(`afade=t=out:ss=${tail + shift}:ns=${frames(s.fadeOut)}`)
+    fades.push('asetpts=N')
+  }
   return [
     'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo',
     // a plain gain: one scalar, exactly as always
@@ -739,10 +755,7 @@ function segmentChain(s: AudioSegment): string[] {
     // timed from the segment's first sample — finer than the preview, which
     // sets the gain once per drawn frame
     ...(curve ? ['asetnsamples=n=480:p=0', 'asetpts=N/SR/TB', `volume='${gainExpr(curve)}':eval=frame`] : []),
-    ...(s.fadeIn > 0.001 ? [`afade=t=in:st=0:d=${Math.min(s.fadeIn, outDur).toFixed(3)}`] : []),
-    ...(s.fadeOut > 0.001
-      ? [`afade=t=out:st=${Math.max(0, outDur - s.fadeOut).toFixed(3)}:d=${Math.min(s.fadeOut, outDur).toFixed(3)}`]
-      : [])
+    ...fades
   ]
 }
 
@@ -767,7 +780,7 @@ export async function premixSegments(
   duration: number,
   outPath: string,
   onProgress?: (done: number, total: number) => void,
-  isCancelled?: () => boolean
+  signal?: AbortSignal
 ): Promise<void> {
   const totalFrames = Math.ceil(duration * MIX_RATE)
   const mix = new Float32Array(totalFrames * MIX_CH)
@@ -776,7 +789,7 @@ export async function premixSegments(
   let done = 0
   const worker = async () => {
     while (next < segs.length) {
-      if (isCancelled?.()) throw new Error('cancelled')
+      if (signal?.aborted) throw new Error('cancelled')
       const s = segs[next++]
       const offset = Math.round(s.start * MIX_RATE) * MIX_CH
       const room = mix.length - offset
@@ -786,7 +799,7 @@ export async function premixSegments(
         '-af', segmentChain(s).join(','), '-f', 'f32le', '-ac', String(MIX_CH), '-ar', String(MIX_RATE), 'pipe:1'
       ]
       await new Promise<void>((resolve, reject) => {
-        const child = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+        const child = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'], signal })
         let err = ''
         let pos = offset
         let carry: Buffer | null = null // f32le sample split across chunks
@@ -809,6 +822,7 @@ export async function premixSegments(
     }
   }
   await Promise.all(Array.from({ length: Math.min(PAR, segs.length) }, worker))
+  if (signal?.aborted) throw new Error('cancelled')
 
   // WAVE_FORMAT_IEEE_FLOAT (3) — ffmpeg reads it back as pcm_f32le
   const dataBytes = mix.length * 4
@@ -820,54 +834,95 @@ export async function premixSegments(
   header.write('data', 36); header.writeUInt32LE(dataBytes, 40)
   const fh = await fsp.open(outPath, 'w')
   try {
-    await fh.write(header)
-    await fh.write(Buffer.from(mix.buffer, mix.byteOffset, dataBytes))
+    await fh.writeFile(header)
+    await fh.writeFile(Buffer.from(mix.buffer, mix.byteOffset, dataBytes))
   } finally {
     await fh.close()
   }
 }
 
+/** Compare native file identities too: different names can still refer to
+ * the same recording. Skip inaccessible unused sources from old projects. */
+export async function checkExportPath(outputPath: string, sources: string[]): Promise<void> {
+  const target = resolve(outputPath)
+  const paths = new Set(sources.filter(Boolean).map((p) => resolve(p)))
+  const conflict = () => new Error(`Нельзя записать экспорт поверх исходника — ${outputPath}`)
+  if (paths.has(target)) throw conflict()
+  const out = await fsp.stat(target, { bigint: true }).catch((e) => {
+    if (e.code === 'ENOENT') return null
+    throw e
+  })
+  if (!out) return
+  if (!out.isFile()) throw new Error(`Нужен путь к файлу экспорта — ${outputPath}`)
+  for (const p of paths) {
+    const src = await fsp.stat(p, { bigint: true }).catch(() => null)
+    if (src && src.dev === out.dev && src.ino === out.ino) throw conflict()
+  }
+}
+
 export class ExportMuxer {
   private child: ChildProcess | null = null
-  private cancelled = false
+  private stop = new AbortController()
 
   cancel() {
-    this.cancelled = true
+    this.stop.abort()
     this.child?.kill('SIGKILL')
   }
 
-  /**
-   * @param videoTemp path to the renderer-produced video-only mp4 ('' for audio-only)
-   */
+  /** Always mux beside the destination. The previous export stays intact
+   * until FFmpeg has closed the new file and its streams have been checked. */
   async run(job: ExportJob, videoTemp: string, onProgress: (p: ExportProgress) => void): Promise<void> {
+    if (job.preset.audioOnly && !job.audioSegments.length) throw new Error('В выбранном диапазоне нет звука')
+    const output = job.outputPath
+    const paths = [...(job.sourcePaths ?? []), ...job.audioSegments.map((s) => s.path), videoTemp]
+    await checkExportPath(output, paths)
+    const id = randomUUID()
+    const part = join(dirname(output), `.kadr-mux-${id}${extname(output)}`)
+    const temps = [part]
+    try {
+      if (this.stop.signal.aborted) throw new Error('cancelled')
+      await this.encode({ ...job, outputPath: part }, videoTemp, onProgress, temps, id)
+      if (job.master !== false) {
+        const { stdout } = await execFileP(FFPROBE, [
+          '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', part
+        ], { signal: this.stop.signal })
+        const streams = stdout.trim().split(/\s+/)
+        if ((!job.preset.audioOnly && !streams.includes('video')) ||
+            (job.audioSegments.length && !streams.includes('audio'))) {
+          throw new Error('Не удалось проверить потоки готового файла')
+        }
+      }
+      if (this.stop.signal.aborted) throw new Error('cancelled')
+      await fsp.rename(part, output)
+    } catch (err) {
+      this.stop.abort()
+      if ((err as Error)?.name === 'AbortError') throw new Error('cancelled')
+      throw err
+    } finally {
+      await Promise.all(temps.map((p) => fsp.unlink(p).catch(() => { /* absent or committed */ })))
+    }
+  }
+
+  private async encode(job: ExportJob, videoTemp: string, onProgress: (p: ExportProgress) => void,
+    temps: string[], id: string): Promise<void> {
     const args: string[] = ['-y', '-v', 'error', '-progress', 'pipe:1']
     // Linux caps a single argv string at 128 KB (MAX_ARG_STRLEN): a timeline
     // with ~1000 SFX clips builds a filter graph past that and spawn() fails
     // with E2BIG. The graph goes through a script file instead of argv.
-    let filterScript: string | null = null
     let segs = job.audioSegments
     const hasVideo = !job.preset.audioOnly
 
     // big timelines: sum the clips ourselves, then mux that one stream
     let premix: string | null = null
     if (segs.length > PREMIX_THRESHOLD) {
-      premix = join(tmpdir(), `kadr-premix-${process.pid}-${Date.now()}.wav`)
-      try {
-        await premixSegments(segs, job.duration, premix,
-          (done, total) => onProgress({ phase: 'mux', progress: 0.5 * (done / total) }),
-          () => this.cancelled)
-      } catch (err) {
-        await fsp.unlink(premix).catch(() => { /* never written */ })
-        throw err
-      }
+      premix = join(tmpdir(), `kadr-premix-${id}.wav`)
+      temps.push(premix)
+      await premixSegments(segs, job.duration, premix,
+        (done, total) => onProgress({ phase: 'mux', progress: 0.5 * (done / total) }),
+        this.stop.signal)
       segs = [{ path: premix, inPoint: 0, duration: job.duration, start: 0, gain: 1, speed: 1, fadeIn: 0, fadeOut: 0 }]
     }
     const muxBase = premix ? 0.5 : 0 // mux progress after a premix continues from its half
-    const cleanupTemps = () => {
-      if (filterScript) fsp.unlink(filterScript).catch(() => { /* already gone */ })
-      if (premix) fsp.unlink(premix).catch(() => { /* already gone */ })
-    }
-
     if (hasVideo) args.push('-i', videoTemp)
     for (const s of segs) {
       args.push(...segmentInput(s))
@@ -884,7 +939,7 @@ export class ExportMuxer {
       // with the same command. concat emits its inputs in order by
       // construction, and the prefix is sample-exact where adelay rounded to
       // 1 ms. scripts/check-audio-placement.mjs runs the real graph.
-      const pad = `apad,atrim=0:${job.duration.toFixed(3)}`
+      const pad = `apad,atrim=end_sample=${Math.round(job.duration * MIX_RATE)}`
       segs.forEach((s, i) => {
         const idx = i + (hasVideo ? 1 : 0)
         const lead = Math.round(s.start * MIX_RATE)
@@ -914,7 +969,8 @@ export class ExportMuxer {
           `${labels.join('')}amix=inputs=${segs.length}:dropout_transition=0,volume=${segs.length}${tail}[aout]`
         )
       }
-      filterScript = join(tmpdir(), `kadr-filter-${process.pid}-${Date.now()}.txt`)
+      const filterScript = join(tmpdir(), `kadr-filter-${id}.txt`)
+      temps.push(filterScript)
       await fsp.writeFile(filterScript, filters.join(';\n'))
       args.push(await filterFileFlagOfFfmpeg(), filterScript)
     }
@@ -934,6 +990,7 @@ export class ExportMuxer {
       args.push('-an')
     }
     args.push('-t', String(job.duration), job.outputPath)
+    if (this.stop.signal.aborted) throw new Error('cancelled')
 
     return new Promise((resolve, reject) => {
       const child = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -953,14 +1010,10 @@ export class ExportMuxer {
         }
       })
       child.stderr!.on('data', (c) => { err += c })
-      child.on('error', (e) => {
-        cleanupTemps()
-        reject(e)
-      })
+      child.on('error', reject)
       child.on('close', (code) => {
         this.child = null
-        cleanupTemps()
-        if (this.cancelled) reject(new Error('cancelled'))
+        if (this.stop.signal.aborted) reject(new Error('cancelled'))
         else if (code === 0) resolve()
         else reject(new Error(`ffmpeg exited ${code}: ${err.slice(0, 800)}`))
       })

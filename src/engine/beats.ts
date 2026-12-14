@@ -1,4 +1,4 @@
-// Beats → timeline markers. The analysis runs in main (audio:analyze — a port
+// Beats → timeline markers. Analysis runs in a worker (audio:analyze — a port
 // of librosa's beat_track, verified beat-for-beat against it, see
 // shared/audioAnalysis.ts); this module decides WHAT is listened to and turns
 // the answer into beat markers, which every drag then snaps to.
@@ -75,6 +75,7 @@ export function beatTarget(project: Project, opts: DetectBeatsOpts, editorRange:
  */
 export async function detectBeats(opts: DetectBeatsOpts = {}): Promise<DetectBeatsResult & { analysis: AudioAnalysisResult }> {
   const st = useEditor.getState()
+  if (useBeatsUi.getState().busy) throw new Error('Поиск битов уже идёт')
   const { range, filter, source } = beatTarget(st.project, opts, st.range)
   if (!(range.end - range.start > 0.5)) throw new Error('слишком короткий участок для поиска битов (нужно больше 0.5 с)')
   const segments = collectRangeAudio(st.project, range.start, range.end, filter)
@@ -82,6 +83,12 @@ export async function detectBeats(opts: DetectBeatsOpts = {}): Promise<DetectBea
   useBeatsUi.setState({ busy: true })
   try {
     const analysis = await window.kadr.audioAnalyze({ audioSegments: segments, duration: range.end - range.start })
+    const current = useEditor.getState()
+    if (current.projectSession !== st.projectSession) throw new Error('Открыт другой проект')
+    if (current.project !== st.project) {
+      const next = collectRangeAudio(current.project, range.start, range.end, filter)
+      if (JSON.stringify(next) !== JSON.stringify(segments)) throw new Error('Звук изменился во время анализа. Повтори поиск битов.')
+    }
     const grid = opts.grid ?? 'all'
     const picked = pickBeats(analysis, grid)
     const beats = picked.map((b) => ({

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { StorageGroupId, StorageScan } from '@shared/types'
 import { scanStorage, pruneStorage } from '@/engine/storage'
+import { ensureProxies } from '@/engine/proxy'
 import { logError } from '@/engine/log'
 import { useT, type TKey } from '@/i18n'
 import { Icon } from './icons'
@@ -64,7 +65,9 @@ export function StoragePanel({ onClose }: { onClose: () => void }) {
     setBusy(true)
     setAsk(null)
     try {
-      const r = await pruneStorage({ group: a.group, scope: a.scope, project: a.project })
+      const r = await pruneStorage({ group: a.group, scope: a.scope, project: a.project,
+        only: a.scope === 'stale' ? scan?.groups.find(g => g.id === a.group)?.stale.names : undefined })
+      if (a.group === 'proxies' && r.removed) ensureProxies()
       if (r.error) logError('хранилище', `удаление отклонено: ${r.error}`)
       else setFreed({ removed: r.removed, bytes: r.bytes })
       // re-count instead of showing what was just deleted: a line that still
@@ -193,12 +196,16 @@ export function StoragePanel({ onClose }: { onClose: () => void }) {
             <span>
               {t(scan?.groups.find((g) => g.id === ask.group)?.rebuildable ? 'stAskRebuild' : 'stAskKept')}
               {' '}{ask.files} · {size(ask.bytes, t)}
+              {ask.scope === 'stale' && <span className="st-candidates">
+                {scan?.groups.find(g => g.id === ask.group)?.stale.names?.map(name =>
+                  <span key={name} className="st-dir">{name}</span>)}
+              </span>}
             </span>
           </div>
           <div className="modal-actions">
             <button onClick={() => setAsk(null)}>{t('cancel')}</button>
             <button className="primary danger" disabled={busy} onClick={() => void run(ask)}>
-              <Icon name="trash" /> {t('stDeleteNow')}
+              <Icon name="trash" /> {t(scan?.groups.find(g => g.id === ask.group)?.rebuildable ? 'stDeleteNow' : 'stTrash')}
             </button>
           </div>
         </div>

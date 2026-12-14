@@ -56,13 +56,14 @@ function findRun(runId?: string, assetId?: string): VoiceRun {
  * by character offset into this file. Edit it and every one of those numbers
  * silently points somewhere else — so a mismatch is refused, never patched up.
  */
-async function assertScriptFresh(run: VoiceRun): Promise<void> {
+export async function readFreshScript(run: VoiceRun): Promise<string> {
   const text = await window.kadr.readTextFile(run.scriptPath)
   if (text === null) throw new Error(`не найден сценарий озвучки: ${run.scriptPath}`)
   if (run.scriptHash && (await sha1(text)) !== run.scriptHash) {
     throw new Error('сценарий изменился после озвучки — индексы слов больше не совпадают. ' +
                     'Переозвучьте текст или верните файл сценария.')
   }
+  return text
 }
 
 function toDefect(run: VoiceRun, raw: RawDefect): AudioDefect {
@@ -108,16 +109,17 @@ export async function checkVoice(opts: CheckOpts = {}):
   const run = findRun(opts.runId, opts.assetId)
   const asset = st().project.assets.find((a) => a.id === run.assetId)
   if (!asset) throw new Error('аудио озвучки пропало из проекта')
-  await assertScriptFresh(run)
-
-  // разбор заменит находки прогона — решения по ним надо сохранить ДО этого,
-  // иначе они исчезнут вместе с находками
-  await flushVerdicts(run.id).catch(() => { /* корпус — не повод срывать разбор */ })
+  const session = st().projectSession
   useVoiceUi.setState({ phase: 'check', progress: 0, stage: 'start', error: '' })
   activity.voiceCheck = true
-  const off = window.kadr.onVoiceProgress(({ progress, stage }) =>
-    useVoiceUi.setState({ progress, stage }))
+  let off: (() => void) | undefined
   try {
+    await readFreshScript(run)
+    if (st().projectSession !== session) throw new Error('Открыт другой проект')
+    await flushVerdicts(run.id).catch(() => { /* корпус — не повод срывать разбор */ })
+    if (st().projectSession !== session) throw new Error('Открыт другой проект')
+    off = window.kadr.onVoiceProgress(({ progress, stage }) =>
+      useVoiceUi.setState({ progress, stage }))
     const res = await window.kadr.voiceCheck({
       audioPath: asset.path,
       scriptPath: run.scriptPath,
@@ -130,7 +132,7 @@ export async function checkVoice(opts: CheckOpts = {}):
     // re-check the run is still there: the analysis takes minutes and the user
     // may well have deleted the clip meanwhile (the reverseClip discipline)
     const live = (st().project.voiceRuns ?? []).find((r) => r.id === run.id)
-    if (!live) throw new Error('озвучка удалена из проекта, пока шёл разбор')
+    if (!live || live.assetId !== asset.id || st().projectSession !== session) throw new Error('Озвучка изменилась за время разбора')
 
     const defects = res.defects.map((raw) => toDefect(run, raw))
     st().applyCheckResult(run.id, {
@@ -138,7 +140,7 @@ export async function checkVoice(opts: CheckOpts = {}):
     }, defects)
     return { runId: run.id, defects: defects.length, trust: res.trust, runDir: res.runDir }
   } finally {
-    off()
+    off?.()
     activity.voiceCheck = false
     useVoiceUi.setState({ phase: 'idle', progress: 0, stage: '' })
   }
@@ -168,6 +170,7 @@ export function cancelCheck(): Promise<void> {
 export async function addUserDefect(assetId: string, start: number, end: number,
                                     kind: 'defect' | 'redo' = 'defect'): Promise<string> {
   const st = () => useEditor.getState()
+  const session = st().projectSession
   const run = findRun(undefined, assetId)
   if (!run.runDir) {
     throw new Error('сначала выполните разбор дефектов — без него не из чего считать фразу')
@@ -182,6 +185,9 @@ export async function addUserDefect(assetId: string, start: number, end: number,
     audioDuration: asset?.duration,
     python: useTtsSettings.getState().settings.ttsqcPython
   })
+  if (st().projectSession !== session || !st().project.voiceRuns?.some(r => r.id === run.id && r.assetId === assetId)) {
+    throw new Error('Проект или озвучка изменились')
+  }
   const d: AudioDefect = {
     id: uid(),
     runId: run.id,

@@ -76,14 +76,19 @@ function check(name, cond, extra = '') {
 function toneAt(file, from, dur = 0.3) {
   const buf = execFileSync('ffmpeg', ['-v', 'error', '-ss', String(from), '-t', String(dur),
     '-i', file, '-f', 's16le', '-ac', '1', '-ar', '48000', '-'], { maxBuffer: 1 << 26 })
-  let cross = 0
+  // The sample at the right endpoint is not in the buffer. Compute the
+  // period between crossings, not a count divided by the entire window.
+  let cross = 0, first = 0, last = 0
   let prev = buf.readInt16LE(0)
   for (let i = 1; i < buf.length / 2; i++) {
     const v = buf.readInt16LE(i * 2)
-    if ((prev < 0 && v >= 0) || (prev > 0 && v <= 0)) cross++
+    if ((prev < 0 && v >= 0) || (prev > 0 && v <= 0)) {
+      last = i - 1 + prev / (prev - v)
+      if (!cross++) first = last
+    }
     prev = v
   }
-  return Math.round(cross / 2 / dur)
+  return cross > 1 ? Math.round(24000 * (cross - 1) / (last - first)) : 0
 }
 
 const chans = (f) => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
@@ -208,6 +213,7 @@ writeIndex()      // разбор фикстуры: без него ручные
 
 // прошлые прогоны оставляют voice.fixN.wav — они не затираются намеренно
 for (const f of readdirSync(DIR)) {
+  if (f === 'mono-out.wav' || f === 'stereo-out.wav') rmSync(`${DIR}/${f}`, { force: true })
   if (/^voice((\.fix\d+)+|\.patch\d+)\.(wav|flac)$/.test(f)) rmSync(`${DIR}/${f}`, { force: true })
   if (/^other\.fix\d+\.(wav|flac)$/.test(f)) rmSync(`${DIR}/${f}`, { force: true })
 }
@@ -649,12 +655,11 @@ try {
     await new Promise((r) => setTimeout(r, 200))
     const listed = document.querySelectorAll('.modal .vv-list div').length
     const warned = !!document.querySelector('.modal .vv-list .tr-error')
-    const clicked = click('Удалить безвозвратно')
+    const clicked = click('В корзину')
     for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 150))
-      const still = [...document.querySelectorAll('.modal button')]
-        .find((b) => b.textContent.includes('Удалить безвозвратно'))
-      if (!still) break
+      if (document.querySelector('.modal .hint-inline') &&
+          [...document.querySelectorAll('.modal .hint-inline')].some(d => d.textContent.includes('В корзине'))) break
     }
     const after = [...document.querySelectorAll('.modal .hint-inline')]
       .map((d) => d.textContent).find((x) => /Промежуточных версий/.test(x)) || ''
@@ -665,12 +670,12 @@ try {
         /Промежуточных версий: \d+/.test(ui.line), JSON.stringify(ui.line))
   check('the first click only asks, listing the files and the warning',
         ui.listed > 0 && ui.warned, `${ui.listed} строк, предупреждение ${ui.warned}`)
-  check('and confirming actually deletes them',
+  check('and confirming moves them out of the project',
         ui.clicked && gone.every((p) => !existsSync(p)), JSON.stringify(ui.after))
   // строка обязана пересчитаться: «версий: 8» сразу после удаления восьми —
   // враньё, и пользователь нажал бы ещё раз
-  check('the dialog then reports what it freed and finds nothing more',
-        /Удалено файлов: 8/.test(ui.after) && /нет/.test(ui.after), JSON.stringify(ui.after))
+  check('the dialog shows how many files moved to trash and finds nothing more',
+        ui.after.includes('В корзине: ' + gone.length) && /нет/.test(ui.after), JSON.stringify(ui.after))
   check('the original and the file on the timeline survive',
         existsSync(VOICE) && cur.every((p) => existsSync(p)), cur.join(', '))
   check('and so does the unrelated chain', existsSync(`${DIR}/other.fix1.wav`))

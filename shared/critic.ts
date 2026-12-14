@@ -385,7 +385,7 @@ const stamp = (ms: number) => {
 export function reportName(c: CriticChain): string {
   const s = stamp(c.createdAt).replace(/[: ]/g, (x) => (x === ' ' ? '_' : ''))
   const sec = (t: number) => t.toFixed(1).replace('.', ',')
-  return `critic_${s}_${sec(c.from)}-${sec(c.to)}s.md`
+  return `critic_${s}_${sec(c.from)}-${sec(c.to)}s_${c.createdAt}_${c.id}.md`
 }
 
 /** the report, in the user's language; sheet links relative to the report's folder */

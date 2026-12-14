@@ -16,86 +16,56 @@
 import { ipcMain, app } from 'electron'
 import { promises as fs } from 'fs'
 import { join } from 'path'
-import { tmpdir } from 'os'
-import { FFMPEG, FFPROBE, mixdownWav, runStream } from './ffmpeg'
-import { AudioAnalyzer, analyzeBeats, featureCurves } from '@shared/audioAnalysis'
-import { analyzeRhythm } from '@shared/rhythm'
-import { sfxFeatures, labelSfx, SFX_ANALYSIS_VERSION, type SfxLabels } from '@shared/sfxFeatures'
+import { Worker } from 'node:worker_threads'
+import { FFMPEG, FFPROBE, runStream } from './ffmpeg'
+import { analyzeRange } from './audioRange'
+import {
+  sfxFeatures, labelSfx, SFX_ANALYSIS_VERSION, type SfxLabels,
+  SFX_SR, sfxProbeArgs, sfxDecodeArgs, sfxMono
+} from '@shared/sfxFeatures'
 import type {
   AnalyzeRequest, AudioAnalysisResult, SfxEntry, MusicEntry, SoundLibrary
 } from '@shared/types'
 
-/**
- * 44.1 kHz, not librosa's default 22.05: the tempo is quantised to whole
- * analysis frames per beat, and at 22.05 kHz (43 frames/s) a 120.19 BPM track
- * can only read as 117.45 or 123.05 — the beats stay put, the number shown is
- * wrong. At 44.1 kHz (86 frames/s) it reads 120.19, and this is the rate the
- * beat path was checked against librosa at, beat for beat (/brag's cues).
- */
-const SR = 44100
+export { analyzeRange }
 
-export async function analyzeRange(req: AnalyzeRequest): Promise<AudioAnalysisResult> {
-  const duration = Number(req.duration)
-  if (!(duration > 0)) throw new Error('analyze: bad duration')
-  const an = new AudioAnalyzer(SR)
-  // Nothing audible (silence, only text/fragment clips): analyse digital
-  // silence of the right length — no beats, flat curves — rather than building
-  // an ffmpeg command with no inputs, which fails.
-  if (!req.audioSegments?.length) {
-    // in one-second pieces: an hour of silence in one array would be 300 MB
-    const zeros = new Float32Array(SR)
-    for (let left = Math.round(duration * SR); left > 0; left -= SR) {
-      an.push(left >= SR ? zeros : zeros.subarray(0, left))
+// Jobs are serialized below. Reuse the worker for consecutive analyses of
+// different ranges in the same bake. It owns no Electron handles and exits
+// after a short idle period to give its FFT buffers back to the OS.
+let analyzer: Worker | undefined
+let idle: NodeJS.Timeout | undefined
+
+function analyzeOffThread(req: AnalyzeRequest): Promise<AudioAnalysisResult> {
+  if (!req.audioSegments?.length) return analyzeRange(req)
+  clearTimeout(idle)
+  return new Promise((resolve, reject) => {
+    const worker = analyzer ??= new Worker(join(__dirname, 'analysisWorker.js'))
+    const clear = () => {
+      worker.off('message', result)
+      worker.off('error', fail)
+      worker.off('exit', exit)
     }
-  } else {
-    const wav = join(tmpdir(), `kadr-analyze-${Date.now()}-${process.pid}.wav`)
-    try {
-      await mixdownWav(req.audioSegments, duration, wav)
-      // f32le chunks are not 4-byte aligned — carry the remainder across chunks
-      let rest: Buffer = Buffer.alloc(0)
-      await runStream(
-        FFMPEG,
-        ['-v', 'error', '-i', wav, '-f', 'f32le', '-ac', '1', '-ar', String(SR), '-'],
-        (chunk) => {
-          const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk
-          const usable = buf.length - (buf.length % 4)
-          if (usable) {
-            const f32 = new Float32Array(usable / 4)
-            new Uint8Array(f32.buffer).set(buf.subarray(0, usable))
-            an.push(f32)
-          }
-          rest = Buffer.from(buf.subarray(usable))
-        }
-      )
-    } finally {
-      fs.unlink(wav).catch(() => { /* never created */ })
+    const fail = (err: Error) => {
+      clear()
+      analyzer = undefined
+      void worker.terminate()
+      reject(err)
     }
-  }
-  const frames = an.finish()
-  const beats = analyzeBeats(frames)
-  const rhythm = analyzeRhythm(frames, beats)
-  const r4 = (v: number) => Math.round(v * 1e4) / 1e4
-  const keep = beats.beats.map((b) => b.time <= duration)
-  return {
-    duration,
-    frameRate: frames.frameRate,
-    tempo: Math.round(beats.tempo * 100) / 100,
-    beats: beats.beats
-      .map((b, i) => ({ time: r4(b.time), intensity: r4(b.intensity), strong: b.strong, ...rhythm.beats[i] }))
-      .filter((_, i) => keep[i]),
-    accentPhase: beats.accentPhase,
-    rhythm: {
-      meter: rhythm.meter,
-      meterConfidence: rhythm.meterConfidence,
-      phaseConfidence: rhythm.phaseConfidence,
-      sections: rhythm.sections,
-      pauses: rhythm.pauses,
-      energy: rhythm.energy,
-      ...(rhythm.kickOffsetMs ? { kickOffsetMs: rhythm.kickOffsetMs } : {})
-    },
-    ...(beats.attack ? { attack: beats.attack } : {}),
-    curves: featureCurves(frames)
-  }
+    const exit = (code: number) => fail(new Error(`Анализ звука прерван (код ${code})`))
+    const result = (msg: { analysis: AudioAnalysisResult } | { error: string }) => {
+      clear()
+      idle = setTimeout(() => {
+        analyzer = undefined
+        void worker.terminate()
+      }, 30_000).unref()
+      if ('error' in msg) reject(new Error(msg.error))
+      else resolve(msg.analysis)
+    }
+    worker.once('message', result)
+    worker.once('error', fail)
+    worker.once('exit', exit)
+    try { worker.postMessage(req) } catch (err) { fail(err as Error) }
+  })
 }
 
 // ------------------------------------------------------------------ library
@@ -106,31 +76,19 @@ export const RESOURCES = () => join(app.getAppPath(), 'resources')
     matrix would scale a stereo file by √2), trimmed to the container duration —
     the input shared/sfxFeatures.ts is defined on and was checked against. */
 async function decodeMono(path: string): Promise<Float32Array> {
-  const SFX_SR = 44100
   let probe = ''
-  await runStream(FFPROBE, ['-v', 'error', '-select_streams', 'a:0', '-show_entries',
-    'stream=channels:format=duration', '-of', 'json', path], (c) => { probe += c })
+  await runStream(FFPROBE, sfxProbeArgs(path), (c) => { probe += c })
   const info = JSON.parse(probe)
-  const ch = Math.max(1, Number(info.streams?.[0]?.channels) || 1)
-  const dur = Number(info.format?.duration)
   const chunks: Buffer[] = []
-  await runStream(FFMPEG, ['-v', 'error', '-i', path, '-ar', String(SFX_SR), '-f', 'f32le', '-'], (c) => chunks.push(c))
+  await runStream(FFMPEG, sfxDecodeArgs(path, info), (c) => chunks.push(c))
   const buf = Buffer.concat(chunks)
   const inter = new Float32Array(buf.length >> 2)
   new Uint8Array(inter.buffer).set(buf.subarray(0, inter.length * 4))
-  let frames = Math.floor(inter.length / ch)
-  if (dur > 0) frames = Math.min(frames, Math.round(dur * SFX_SR))
-  const mono = new Float32Array(frames)
-  for (let i = 0; i < frames; i++) {
-    let v = 0
-    for (let c = 0; c < ch; c++) v += inter[i * ch + c]
-    mono[i] = v / ch
-  }
-  return mono
+  return sfxMono(inter, info)
 }
 
 export async function analyzeSoundFile(path: string) {
-  const x = sfxFeatures(await decodeMono(path), 44100)
+  const x = sfxFeatures(await decodeMono(path), SFX_SR)
   return { features: x, labels: labelSfx(x) }
 }
 
@@ -165,6 +123,15 @@ interface UserCatalogEntry {
   uses?: string[]
   tags?: string[]
   note?: string
+}
+
+// Scanning may also update the catalogue. Serialize the entire transaction
+// so a rescan cannot overwrite a description edited while analysis ran.
+let catalogTail: Promise<unknown> = Promise.resolve()
+function withCatalog<T>(fn: () => Promise<T>): Promise<T> {
+  const result = catalogTail.then(fn)
+  catalogTail = result.catch(() => {})
+  return result
 }
 
 /**
@@ -236,6 +203,15 @@ async function userSounds(): Promise<SfxEntry[]> {
  * user catalogue and carried across re-analysis. Returns the updated entry.
  */
 export async function setUserSoundMeta(id: string, meta: { uses?: unknown; tags?: unknown; note?: unknown }): Promise<SfxEntry> {
+  return withCatalog(async () => {
+    await updateUserSoundMeta(id, meta)
+    cached = null
+    cached = await buildLibrary()
+    return cached.sfx.find((s) => s.id === id)!
+  })
+}
+
+async function updateUserSoundMeta(id: string, meta: { uses?: unknown; tags?: unknown; note?: unknown }): Promise<void> {
   if (typeof id !== 'string' || !id.startsWith('user:')) throw new Error('only the user\'s own sounds (id "user:…") can be described')
   const rel = id.slice(5)
   await userSounds() // make sure the catalogue knows the file
@@ -253,8 +229,6 @@ export async function setUserSoundMeta(id: string, meta: { uses?: unknown; tags?
   const tmp = `${USER_CATALOG()}.part`
   await fs.writeFile(tmp, JSON.stringify({ schemaVersion: 1, files: c.files }, null, 1) + '\n')
   await fs.rename(tmp, USER_CATALOG())
-  const lib = await soundLibrary(true)
-  return lib.sfx.find((s) => s.id === id)!
 }
 
 let cached: SoundLibrary | null = null
@@ -263,7 +237,7 @@ let building: Promise<SoundLibrary> | null = null
 export function soundLibrary(rescan = false): Promise<SoundLibrary> {
   if (cached && !rescan) return Promise.resolve(cached)
   if (!building) {
-    building = buildLibrary().then((lib) => {
+    building = withCatalog(buildLibrary).then((lib) => {
       cached = lib
       return lib
     }).finally(() => { building = null })
@@ -334,7 +308,7 @@ let chain: Promise<unknown> = Promise.resolve()
 
 export function registerSoundsIpc() {
   ipcMain.handle('audio:analyze', (_e, req: AnalyzeRequest) => {
-    const job = chain.then(() => analyzeRange(req))
+    const job = chain.then(() => analyzeOffThread(req))
     chain = job.catch(() => undefined)
     return job
   })

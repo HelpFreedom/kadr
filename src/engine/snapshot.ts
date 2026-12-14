@@ -87,10 +87,15 @@ async function inShotMode<T>(times: number[], fn: () => Promise<T>): Promise<T> 
   }
 }
 
+function guardSession(session: number) {
+  if (session !== useEditor.getState().projectSession) throw new Error('Открыт другой проект')
+}
+
 /** Move to `t` and wait until the preview canvas really shows it: media
     seeked, every captured fragment on the right frame and DRAWN, then drawn
     into the compositor right now. */
-async function settleAt(t: number): Promise<void> {
+async function settleAt(t: number, session: number): Promise<void> {
+  guardSession(session)
   const st = () => useEditor.getState()
   if (Math.abs(t - st().playhead) > 1e-9) st().setPlayhead(t)
   const forced = hasFragmentsNear(t)
@@ -99,6 +104,7 @@ async function settleAt(t: number): Promise<void> {
   await sleep(350)
   const deadline = Date.now() + 12000
   for (;;) {
+    guardSession(session)
     const ready = !st().previewLoading && (!forced || captureReady(st().project, t))
     if (ready || Date.now() > deadline) break
     await sleep(120)
@@ -121,20 +127,21 @@ async function settleAt(t: number): Promise<void> {
     // geometry and shader compiles — seconds, not the old 6 s budget
     const fDeadline = Date.now() + 20000
     while (Date.now() < fDeadline && fresh.size < targets.length) {
-      for (const { fragmentId, expectedFrame } of targets) {
-        if (fresh.has(fragmentId)) continue
-        const drawn = await window.kadr.fragmentCaptureQuery(fragmentId)
+      guardSession(session)
+      for (const { captureId, expectedFrame } of targets) {
+        if (fresh.has(captureId)) continue
+        const drawn = await window.kadr.fragmentCaptureQuery(captureId)
         if (drawn === expectedFrame) {
-          if (!matchedAt.has(fragmentId)) {
-            matchedAt.set(fragmentId, Date.now())
-            vAtMatch.set(fragmentId, captureVersion(fragmentId))
+          if (!matchedAt.has(captureId)) {
+            matchedAt.set(captureId, Date.now())
+            vAtMatch.set(captureId, captureVersion(captureId))
           }
-          const painted = captureVersion(fragmentId) > (vAtMatch.get(fragmentId) ?? 0)
+          const painted = captureVersion(captureId) > (vAtMatch.get(captureId) ?? 0)
           // a page with nothing left to paint sends no new frame: 500 ms
           // after a confirmed draw the frame we hold is that one
-          if (painted || Date.now() - matchedAt.get(fragmentId)! > 500) fresh.add(fragmentId)
+          if (painted || Date.now() - matchedAt.get(captureId)! > 500) fresh.add(captureId)
         } else {
-          matchedAt.delete(fragmentId)
+          matchedAt.delete(captureId)
         }
       }
       if (fresh.size < targets.length) {
@@ -144,9 +151,9 @@ async function settleAt(t: number): Promise<void> {
     }
     if (fresh.size < targets.length) {
       const dbg = await Promise.all(targets.map(async (x) => ({
-        id: x.fragmentId, want: x.expectedFrame,
-        got: await window.kadr.fragmentCaptureQuery(x.fragmentId),
-        v: captureVersion(x.fragmentId)
+        id: x.captureId, want: x.expectedFrame,
+        got: await window.kadr.fragmentCaptureQuery(x.captureId),
+        v: captureVersion(x.captureId)
       })))
       logWarn('снимок', `фрагменты не успели нарисовать кадр ${t.toFixed(2)} с за 20 с — снимок может быть неполным`, dbg)
     }
@@ -154,6 +161,7 @@ async function settleAt(t: number): Promise<void> {
   await sleep(forced ? 250 : 600)
   // the preview rAF loop may be throttled to a standstill while the window
   // is occluded — never rely on it having drawn: composite the frame NOW
+  guardSession(session)
   previewPlayer?.drawNow()
 }
 
@@ -185,17 +193,22 @@ export async function snapshotFrame(opts: {
 } = {}): Promise<SnapshotResult> {
   const st = () => useEditor.getState()
   if (!previewCanvas) throw new Error('preview is not mounted')
+  const session = st().projectSession
   const dir = await snapshotDir(opts)
+  guardSession(session)
   const t = opts.t ?? st().playhead
   return inShotMode([t], async () => {
-    await settleAt(t)
+    await settleAt(t, session)
     const canvas = previewCanvas!
     const buf = await pngOf(canvas)
+    guardSession(session)
     const base = `${st().project.name || 'kadr'}_${stamp(t, st().project.fps)}`
     const path = await window.kadr.saveSnapshot(dir, base, buf)
     let assetId: string | null = null
+    guardSession(session)
     if (opts.importToBin !== false) {
       await importFiles([path], null)
+      guardSession(session)
       assetId = st().project.assets.find((a) => a.path === path)?.id ?? null
     }
     return { path, assetId, width: canvas.width, height: canvas.height }
@@ -230,7 +243,9 @@ export async function contactSheet(opts: {
   const times = (opts.times ?? []).filter((t) => Number.isFinite(t) && t >= 0)
   if (!times.length) throw new Error('contactSheet: no times')
   if (times.length > 48) throw new Error('contactSheet: at most 48 frames per sheet')
+  const session = st().projectSession
   const dir = await snapshotDir({ dir: opts.dir })
+  guardSession(session)
   const p = st().project
   const cols = Math.max(1, Math.min(times.length, Math.round(opts.cols ?? Math.min(4, times.length))))
   const rows = Math.ceil(times.length / cols)
@@ -247,23 +262,27 @@ export async function contactSheet(opts: {
   g.fillRect(0, 0, sheet.width, sheet.height)
   const saved = st().playhead
   const frames: SheetResult['frames'] = []
-  await inShotMode(times, async () => {
-    for (let i = 0; i < times.length; i++) {
-      const t = times[i]
-      await settleAt(t)
-      const x = pad + (i % cols) * (fw + pad)
-      const y = pad + Math.floor(i / cols) * cellH
-      g.drawImage(previewCanvas!, x, y, fw, fh)
-      const text = sheetLabel(t, p.fps)
-      g.fillStyle = token('--c-text-2', 'white')
-      g.font = `${label}px ui-monospace, "DejaVu Sans Mono", monospace`
-      g.textBaseline = 'top'
-      g.fillText(text, x, y + fh + Math.round(pad / 2))
-      frames.push({ t, x, y, w: fw, h: fh, label: text })
-    }
-  })
-  st().setPlayhead(saved)
+  try {
+    await inShotMode(times, async () => {
+      for (let i = 0; i < times.length; i++) {
+        const t = times[i]
+        await settleAt(t, session)
+        const x = pad + (i % cols) * (fw + pad)
+        const y = pad + Math.floor(i / cols) * cellH
+        g.drawImage(previewCanvas!, x, y, fw, fh)
+        const text = sheetLabel(t, p.fps)
+        g.fillStyle = token('--c-text-2', 'white')
+        g.font = `${label}px ui-monospace, "DejaVu Sans Mono", monospace`
+        g.textBaseline = 'top'
+        g.fillText(text, x, y + fh + Math.round(pad / 2))
+        frames.push({ t, x, y, w: fw, h: fh, label: text })
+      }
+    })
+  } finally {
+    if (session === st().projectSession) st().setPlayhead(saved)
+  }
   const buf = await pngOf(sheet)
+  guardSession(session)
   const base = `${p.name || 'kadr'}_sheet_${stamp(times[0], p.fps)}_${times.length}`
   const path = await window.kadr.saveSnapshot(dir, base, buf)
   return { path, width: sheet.width, height: sheet.height, frames, ...(opts.inline && { image: inlineSheet(sheet) }) }
@@ -308,12 +327,13 @@ export async function framePixels(times: number[]): Promise<ImageData[]> {
   if (!previewCanvas) throw new Error('preview is not mounted')
   const st = () => useEditor.getState()
   const saved = st().playhead
+  const session = st().projectSession
   const out: ImageData[] = []
   const c = document.createElement('canvas')
   try {
     await inShotMode(times, async () => {
       for (const t of times) {
-        await settleAt(t)
+        await settleAt(t, session)
         const src = previewCanvas!
         c.width = src.width
         c.height = src.height
@@ -324,7 +344,7 @@ export async function framePixels(times: number[]): Promise<ImageData[]> {
       }
     })
   } finally {
-    st().setPlayhead(saved)
+    if (session === st().projectSession) st().setPlayhead(saved)
   }
   return out
 }

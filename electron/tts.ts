@@ -11,7 +11,7 @@
 import { app, ipcMain, session, BrowserWindow, Session } from 'electron'
 import { spawn, execFile } from 'child_process'
 import { promisify } from 'util'
-import { promises as fs } from 'fs'
+import { promises as fs, constants } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { createHash } from 'crypto'
@@ -262,6 +262,19 @@ async function speechBounds(file: string, duration: number): Promise<[number, nu
   return b > a ? [a, b] : [0, duration]
 }
 
+// Only directories created by this process can be reclaimed. User files
+// and explicit outPath destinations never enter this map.
+const patches = new Map<string, string>()
+
+async function releasePhrases(paths: string[]) {
+  for (const path of paths) {
+    const dir = patches.get(path)
+    if (!dir) continue
+    await fs.rm(dir, { recursive: true, force: true })
+    patches.delete(path)
+  }
+}
+
 /**
  * One phrase, ready to be spliced in: synthesised, sped up exactly like the
  * file it patches, and with its own leading/trailing silence cut back to a
@@ -276,11 +289,13 @@ async function speakPhrase(req: PhraseSynthRequest): Promise<PhraseSynthResult> 
   // времени резать и добивать надо на tempo больше
   const wantLead = (req.keepLead ?? 0.06) * tempo
   const wantTail = (req.keepTail ?? 0.06) * tempo
-  const dir = await fs.mkdtemp(join(tmpdir(), 'kadr-phrase-'))
+  let dir: string | undefined
   const j = { cancelled: false, abort: new AbortController(), ff: null as ReturnType<typeof spawn> | null }
   job = j
   const warnings: string[] = []
   try {
+    dir = await fs.mkdtemp(join(tmpdir(), 'kadr-phrase-'))
+    if (j.cancelled) throw new Error('cancelled')
     const fmt = req.params.outputFormat || 'mp3_44100_128'
     const ext = fmt.startsWith('pcm_') ? 'pcm' : 'mp3'
     const rawFile = join(dir, `phrase.${ext}`)
@@ -336,21 +351,27 @@ async function speakPhrase(req: PhraseSynthRequest): Promise<PhraseSynthResult> 
     if (leadShort > 0.001) chain.push(`adelay=${Math.round(leadShort * 1000)}:all=1`)
     if (tailShort > 0.001) chain.push(`apad=pad_dur=${tailShort.toFixed(4)}`)
     if (Math.abs(tempo - 1) > 1e-4) chain.push(...atempoChain(tempo))
-    const args = ['-y', '-v', 'error']
+    const outPath = req.outPath ?? join(dir, 'take.flac')
+    const args = ['-n', '-v', 'error']
     if (!MOCK) args.push(...inputArgs(decoded, fmt))
     else args.push('-i', decoded)
     // раскладку тоже не навязываем: склейка сама приведёт заплатку к раскладке
     // исходного файла, причём копированием канала, а не матрицей сведения
-    args.push('-af', chain.join(','), '-ar', '48000', ...audioCodecArgs(req.outPath), req.outPath)
+    args.push('-af', chain.join(','), '-ar', '48000', ...audioCodecArgs(outPath), outPath)
     await run(FFMPEG, args, (c) => { j.ff = c })
     if (j.cancelled) throw new Error('cancelled')
 
-    const duration = await probeDuration(req.outPath)
+    const duration = await probeDuration(outPath)
     if (!duration) throw new Error('после обрезки не осталось звука')
-    return { path: req.outPath, duration, requestId, warnings }
+    if (j.cancelled) throw new Error('cancelled')
+    if (!req.outPath) {
+      patches.set(outPath, dir)
+      dir = undefined
+    }
+    return { path: outPath, duration, requestId, warnings }
   } finally {
     job = null
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => { /* gone */ })
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => { /* gone */ })
   }
 }
 
@@ -439,10 +460,8 @@ async function speak(win: BrowserWindow, req: TtsRequest): Promise<TtsResult> {
   const tempo = req.tempo && req.tempo > 0 ? req.tempo : 1
   const script = normalizeScript(req.text)
   if (!script.trim()) throw new Error('текст пуст')
-  const dir = await fs.mkdtemp(join(tmpdir(), 'kadr-tts-'))
-
-  // the busy flag goes up only once nothing between here and the try/finally
-  // can throw — otherwise it would stay up and refuse every later synthesis
+  // Reserve the shared synthesizer before the first asynchronous operation.
+  let dir: string | undefined
   const j = { cancelled: false, abort: new AbortController(), ff: null as ReturnType<typeof spawn> | null }
   job = j
   const send = (progress: number, stage: string, text?: string) =>
@@ -450,10 +469,21 @@ async function speak(win: BrowserWindow, req: TtsRequest): Promise<TtsResult> {
   // расширение снимаем любое: озвучка пишется в .flac, а у пользователя могут
   // лежать старые .wav — сценарий обязан лечь рядом под тем же именем
   const scriptPath = req.outPath.replace(/\.(wav|flac)$/i, '') + '.script.txt'
+  let created = false
+  let complete = false
   try {
+    dir = await fs.mkdtemp(join(tmpdir(), 'kadr-tts-'))
+    if (j.cancelled) throw new Error('cancelled')
+    const temp = join(dir, /\.wav$/i.test(req.outPath) ? 'take.wav' : 'take.flac')
+    await fs.lstat(req.outPath).then(() => { throw new Error('Файл озвучки уже существует') }, e => {
+      if (e.code !== 'ENOENT') throw e
+    })
     // the script is written BEFORE the audio: it is what the detector aligns
     // against, and a file whose script went missing cannot be checked at all
-    await fs.writeFile(scriptPath, script, 'utf8')
+    const fd = await fs.open(scriptPath, 'wx')
+    created = true
+    try { await fd.writeFile(script, 'utf8') } finally { await fd.close() }
+    if (j.cancelled) throw new Error('cancelled')
     const scriptHash = createHash('sha1').update(script, 'utf8').digest('hex')
 
     const fmt = req.params.outputFormat || 'mp3_44100_128'
@@ -463,7 +493,7 @@ async function speak(win: BrowserWindow, req: TtsRequest): Promise<TtsResult> {
 
     if (MOCK) {
       send(0.4, 'synth')
-      await mockSpeech(script, tempo, req.outPath, (c) => { j.ff = c })
+      await mockSpeech(script, tempo, temp, (c) => { j.ff = c })
     } else {
       const key = await readKey()
       if (!key) throw new Error('API-ключ не задан')
@@ -485,18 +515,22 @@ async function speak(win: BrowserWindow, req: TtsRequest): Promise<TtsResult> {
       }
       if (j.cancelled) throw new Error('cancelled')
       send(0.92, 'assemble')
-      await assemble(files, fmt, tempo, req.outPath, (c) => { j.ff = c })
+      await assemble(files, fmt, tempo, temp, (c) => { j.ff = c })
     }
     if (j.cancelled) throw new Error('cancelled')
 
-    const duration = await probeDuration(req.outPath)
+    const duration = await probeDuration(temp)
     if (!duration) throw new Error('получился пустой аудиофайл')
+    if (j.cancelled) throw new Error('cancelled')
+    await fs.copyFile(temp, req.outPath, constants.COPYFILE_EXCL)
+    complete = true
     send(1, 'done')
     return { path: req.outPath, duration, scriptPath, scriptHash,
              chunks: Math.max(1, files.length), requestIds, tempo }
   } finally {
+    if (created && !complete) await fs.unlink(scriptPath).catch(() => {})
     job = null
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => { /* gone */ })
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => { /* gone */ })
   }
 }
 
@@ -523,6 +557,7 @@ export function registerTtsIpc(getWin: () => BrowserWindow | null) {
     if (!win) throw new Error('no window')
     return speak(win, req)
   })
+  ipcMain.handle('tts:release-phrases', (_e, paths: string[]) => releasePhrases(paths))
   ipcMain.handle('tts:speak-phrase', (_e, req: PhraseSynthRequest) => speakPhrase(req))
   ipcMain.handle('tts:cancel', () => {
     if (!job) return

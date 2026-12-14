@@ -8,6 +8,7 @@
 // Что именно удалять, решает MAIN. Отсюда уходит только список файлов, которые
 // проекту НУЖНЫ; назвать файл на удаление рендерер не может в принципе — это и
 // есть страховка от того, чтобы скрипт или ошибка в UI снесли чужое.
+import { openProjectInfo, recentProjects } from './storage'
 import { useEditor } from '@/state/store'
 import type { VoiceVersionsResult } from '@shared/types'
 
@@ -20,15 +21,18 @@ function keepList(): string[] {
   return [...seen]
 }
 
-/** Сколько промежуточных версий лежит на диске и сколько они занимают. */
-export function scanVoiceVersions(): Promise<VoiceVersionsResult> {
-  return window.kadr.voiceVersions({ keep: keepList() })
+async function versions(apply: boolean, only?: string[]): Promise<VoiceVersionsResult> {
+  const projects = await recentProjects()
+  const open = openProjectInfo()
+  if (open.path && !projects.includes(open.path)) projects.push(open.path)
+  return window.kadr.voiceVersions({ keep: keepList(), projects, protect: open.assets, apply, only })
 }
 
-/**
- * Удалить их. Действие НЕОБРАТИМО — отмены у файловой системы нет, поэтому
- * вызывать только после явного подтверждения со списком.
- */
-export function pruneVoiceVersions(): Promise<VoiceVersionsResult> {
-  return window.kadr.voiceVersions({ keep: keepList(), apply: true })
+export function scanVoiceVersions() {
+  return versions(false)
+}
+
+/** Move only confirmed, still unused takes to the OS trash. */
+export function pruneVoiceVersions(only?: string[]) {
+  return versions(true, only)
 }

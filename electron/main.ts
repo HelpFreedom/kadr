@@ -5,10 +5,11 @@ import { tmpdir } from 'os'
 import { createHash, randomBytes } from 'crypto'
 import { execFile } from 'child_process'
 import {
-  probeMedia, makeProxy, makeDecoded, makeReversed, measureLoudness, packedAlphaPlan,
+  probeMedia, makeProxy, makeDecoded, makeReversed, checkExportPath, measureLoudness, packedAlphaPlan,
   ExportMuxer, RawVideoEncoder, meanVolume, probeBasic
 } from './ffmpeg'
 import { mediaCacheKey, proxySuffix, decodedSuffix, reverseSuffix } from './cacheKeys'
+import { writeProjectFile, writeTranscriptPair } from './projectFiles'
 import { registerStorageIpc } from './storage'
 import { registerClaudeIpc } from './claude'
 import { registerTranscribeIpc } from './transcribe'
@@ -103,7 +104,15 @@ function createWindow() {
     }
   })
   win.setMenuBarVisibility(false)
-  const owner = win
+  let closing = false
+  // Only the main process knows whether a blocked beforeunload was a
+  // window-close request or a reload. Resume the same action after the
+  // renderer has flushed pending edits and obtained the user's decision.
+  win.on('close', () => { closing = true })
+  win.webContents.on('will-prevent-unload', () => {
+    win?.webContents.send('project:blocked', closing)
+    closing = false
+  })
   // A reload of the editor page forgets which fragment capture windows it
   // asked for, but main keeps them — found as windows of a project closed
   // hours earlier, still rendering 60 frames a second offscreen. The new page
@@ -147,11 +156,8 @@ function createWindow() {
     if (frameName !== PREVIEW_WIN) return
     child.setMenuBarVisibility(false)
     child.removeMenu()
-    // closing the editor must not leave the preview window behind: while one
-    // is open window-all-closed never fires and the app would never quit
-    const closeChild = () => { if (!child.isDestroyed()) child.destroy() }
-    owner.on('close', closeChild)
-    child.on('closed', () => owner.isDestroyed() || owner.removeListener('close', closeChild))
+    // The main window’s closed handler disposes of this child, but only
+    // after the user accepts closing the document.
   })
   // a killed/crashed renderer leaves a dead window and an immortal main
   // process (the running project is lost either way — autosave has it);
@@ -347,6 +353,19 @@ const userStorePath = (name: string) =>
 const proxyDir = () => join(app.getPath('userData'), 'proxies')
 let proxyChain: Promise<unknown> = Promise.resolve()
 
+// A crashed writer or a damaged cache can leave a path which exists but
+// cannot be played. Check just the container signature, without ffprobe.
+async function proxyReady(path: string, alpha: boolean): Promise<boolean> {
+  try {
+    const file = await fs.open(path, 'r')
+    try {
+      const head = Buffer.allocUnsafe(8)
+      if ((await file.read(head, 0, head.length, 0)).bytesRead !== head.length) return false
+      return alpha ? head.readUInt32BE(0) === 0x1a45dfa3 : head.toString('ascii', 4) === 'ftyp'
+    } finally { await file.close() }
+  } catch { return false }
+}
+
 async function requestProxy(
   srcPath: string,
   duration: number,
@@ -360,16 +379,10 @@ async function requestProxy(
   const key = mediaCacheKey(srcPath, stat.size, stat.mtimeMs, proxySuffix(opts?.alpha, !!hdr))
   const ext = opts?.alpha ? 'webm' : 'mp4'
   const out = join(proxyDir(), `${key}.${ext}`)
-  try {
-    await fs.access(out)
-    return out
-  } catch { /* not built yet */ }
+  if (await proxyReady(out, !!opts?.alpha)) return out
   await fs.mkdir(proxyDir(), { recursive: true })
   const job = proxyChain.then(async () => {
-    try {
-      await fs.access(out)
-      return // built while we waited in the queue
-    } catch { /* still missing */ }
+    if (await proxyReady(out, !!opts?.alpha)) return // already rebuilt in the queue
     const tmp = join(proxyDir(), `${key}.part.${ext}`)
     try {
       await makeProxy(srcPath, tmp, duration, (p) => {
@@ -521,11 +534,12 @@ async function requestReversed(
   srcPath: string,
   start: number,
   duration: number,
-  info: { kind: string; hasAudio: boolean; width: number; height: number; fps: number }
+  info: { kind: string; hasAudio: boolean; width: number; height: number; fps: number; hasAlpha?: boolean; codec?: string }
 ): Promise<string> {
   const stat = statSync(srcPath)
   const key = mediaCacheKey(srcPath, stat.size, stat.mtimeMs, reverseSuffix(start, duration))
-  const out = join(reverseDir(), `${key}.${info.kind === 'video' ? 'mp4' : 'wav'}`)
+  const ext = info.kind === 'video' ? (info.hasAlpha ? 'webm' : 'mp4') : 'wav'
+  const out = join(reverseDir(), `${key}.${ext}`)
   try {
     await fs.access(out)
     return out
@@ -536,7 +550,7 @@ async function requestReversed(
       await fs.access(out)
       return // built while queued
     } catch { /* still missing */ }
-    const tmp = join(reverseDir(), `${key}.part.${info.kind === 'video' ? 'mp4' : 'wav'}`)
+    const tmp = join(reverseDir(), `${key}.part.${ext}`)
     try {
       await makeReversed(srcPath, start, duration, tmp, info, join(reverseDir(), `${key}.tmp`), (p) => {
         win?.webContents.send('reverse:progress', { path: srcPath, start, duration, progress: p })
@@ -607,7 +621,7 @@ function registerIpc() {
   ipcMain.handle(
     'media:reverse',
     (_e, srcPath: string, start: number, duration: number, info: {
-      kind: string; hasAudio: boolean; width: number; height: number; fps: number
+      kind: string; hasAudio: boolean; width: number; height: number; fps: number; hasAlpha?: boolean; codec?: string
     }) => requestReversed(srcPath, start, duration, info)
   )
 
@@ -809,6 +823,20 @@ function registerIpc() {
     return out
   })
 
+  ipcMain.handle('file:write-transcript', (_e, base: string, srt: string, txt: string) =>
+    writeTranscriptPair(base, srt, txt))
+  ipcMain.on('project:close', e => {
+    if (win && !win.isDestroyed() && win.webContents === e.sender && e.senderFrame === e.sender.mainFrame) win.close()
+  })
+  ipcMain.handle('project:confirm', async (_e, name: string, ru: boolean) => {
+    const { response } = await dialog.showMessageBox(win!, {
+      type: 'question', defaultId: 0, cancelId: 2, noLink: true,
+      message: ru ? `Сохранить изменения в «${name}»?` : `Save changes to “${name}”?`,
+      buttons: ru ? ['Сохранить', 'Не сохранять', 'Отмена'] : ['Save', 'Discard', 'Cancel']
+    })
+    return ['save', 'discard', 'cancel'][response] ?? 'cancel'
+  })
+
   ipcMain.handle('project:save-dialog', async (_e, currentName: string) => {
     const r = await dialog.showSaveDialog(win!, {
       defaultPath: join(await lastDir('project'), `${currentName}.kadr`),
@@ -835,7 +863,7 @@ function registerIpc() {
   })
 
   ipcMain.handle('project:write', async (_e, path: string, project: Project) => {
-    await fs.writeFile(path, JSON.stringify(project, null, 1), 'utf-8')
+    await writeProjectFile(path, project)
   })
 
   // periodic safety net: <name>.autosave.kadr next to the saved project
@@ -847,9 +875,7 @@ function registerIpc() {
       ? basename(mainPath, '.kadr')
       : (project.name || 'Untitled').replace(/[^\p{L}\p{N}._ -]/gu, '').trim() || 'Untitled'
     const out = join(dir, `${base}.autosave.kadr`)
-    const tmp = `${out}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(project, null, 1), 'utf-8')
-    await fs.rename(tmp, out)
+    await writeProjectFile(out, project)
     return out
   })
 
@@ -864,10 +890,11 @@ function registerIpc() {
   })
 
   ipcMain.handle('export:begin', async (_e, job: ExportJob) => {
+    await checkExportPath(job.outputPath, job.sourcePaths ?? [])
     await cleanupExport()
     // next to the output, not in a tmpfs /tmp (shared/exportTemp.ts, kadr#17)
     const videoTemp = exportTempPath(job.outputPath, 'mux', tmpdir(), writableDir)
-    const fh = job.preset.audioOnly ? null : await fs.open(videoTemp, 'w')
+    const fh = job.preset.audioOnly ? null : await fs.open(videoTemp, 'wx')
     exportState = {
       job, videoTemp, fh, muxer: null, raw: null, rawEncoded: false,
       rawWss: null, rawChain: Promise.resolve(), rawErr: null
@@ -876,7 +903,13 @@ function registerIpc() {
 
   ipcMain.handle('export:video-chunk', async (_e, data: ArrayBuffer, position: number) => {
     if (!exportState?.fh) throw new Error('no export in progress')
-    await exportState.fh.write(Buffer.from(data), 0, data.byteLength, position)
+    const fh = exportState.fh
+    const bytes = Buffer.from(data)
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesWritten } = await fh.write(bytes, offset, bytes.length - offset, position + offset)
+      if (!bytesWritten) throw new Error('Не удалось записать видеопоток')
+      offset += bytesWritten
+    }
   })
 
   // direct ffmpeg encode: raw RGBA frames from the renderer over stdin;
@@ -888,6 +921,7 @@ function registerIpc() {
     if (!exportState) throw new Error('no export in progress')
     const st = exportState
     await st.fh?.close()
+    if (exportState !== st) throw new Error('cancelled')
     st.fh = null
     const preset = st.job.preset
     st.raw = new RawVideoEncoder()
@@ -902,6 +936,7 @@ function registerIpc() {
       const { WebSocketServer } = await import('ws')
       const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
       await new Promise<void>((res, rej) => { wss.once('listening', res); wss.once('error', rej) })
+      if (exportState !== st) { wss.close(); return 0 }
       let pendingWrites = 0
       wss.on('connection', (sock) => {
         sock.on('message', (data) => {
@@ -933,6 +968,7 @@ function registerIpc() {
     if (st.videoTemp !== path) {
       try { await fs.unlink(st.videoTemp) } catch { /* never written */ }
     }
+    if (exportState !== st) throw new Error('cancelled')
     st.videoTemp = path
     st.rawEncoded = true
   })
@@ -956,10 +992,12 @@ function registerIpc() {
   ipcMain.handle('export:video-done', async () => {
     if (!exportState) throw new Error('no export in progress')
     const st = exportState
-    await st.fh?.close()
-    st.fh = null
+    // Publish before the first await so cancel can stop this mux even
+    // while the last write is being flushed.
     st.muxer = new ExportMuxer()
     try {
+      await st.fh?.close()
+      st.fh = null
       // raw path already produced the final video stream — never re-encode it
       const job = st.rawEncoded
         ? { ...st.job, preset: { ...st.job.preset, ffmpegVideo: 'copy' as const } }
@@ -1006,7 +1044,7 @@ async function cleanupExport(keepVideo = false) {
   st.raw?.kill()
   st.rawWss?.close()
   try { await st.fh?.close() } catch { /* already closed */ }
-  if (!keepVideo) {
+  if (!keepVideo && !st.job.preset.audioOnly) {
     try { await fs.unlink(st.videoTemp) } catch { /* never created */ }
   }
 }

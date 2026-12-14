@@ -3,16 +3,14 @@
 // borders, snapping to the frame and to other layers, and a zoomable
 // mini-timeline with draggable keyframe diamonds.
 import { useEffect, useRef, useState } from 'react'
-import type { Anim, Clip, Keyframe, MaskShape, MaskShapeType } from '@shared/types'
+import type { Anim, Clip, MaskShape, MaskShapeType } from '@shared/types'
 import { useEditor, findClip, usePosePresets, type PosePreset } from '@/state/store'
 import { evalAnim } from '@/engine/anim'
 import { videoLayersAt } from '@/engine/player'
 import { useT, type TKey } from '@/i18n'
 import { Icon, type IconName } from './icons'
 import { CtxMenu } from './CtxMenu'
-import { useContentWidth } from './animUtils'
-
-const KF_EPS = 0.02
+import { KF_EPS, applyValue, keyTimes, resetValue, snap1, useContentWidth, windowDrag } from './animUtils'
 
 interface ParamDef {
   key: string
@@ -71,65 +69,6 @@ const makeShapeParams = (i: number): ParamDef[] => [
   shapeParam(i, 'featherIn', 'featherIn', 0.005, 0, 0.5),
   shapeParam(i, 'featherOut', 'featherOut', 0.005, 0, 0.5)
 ]
-
-function sortedKfs(a: Anim): Keyframe[] {
-  return [...(a.keyframes ?? [])].sort((x, y) => x.time - y.time)
-}
-
-function upsertKf(a: Anim, time: number, value: number): Anim {
-  const existing = a.keyframes?.find((k) => Math.abs(k.time - time) < KF_EPS)
-  const kfs = sortedKfs(a).filter((k) => Math.abs(k.time - time) >= KF_EPS)
-  kfs.push({ time, value, easing: existing?.easing ?? 'linear' })
-  kfs.sort((x, y) => x.time - y.time)
-  return { ...a, keyframes: kfs }
-}
-
-/**
- * Apply a new value. Once a parameter has keyframes, every edit is its own
- * state — a keyframe at the playhead (so a rotation at frame 1 and a move at
- * frame 120 stay independent). The link toggle only controls whether editing
- * a *static* parameter starts recording keyframes.
- */
-function applyValue(anim: Anim, rel: number, value: number, linked: boolean): Anim {
-  if (anim.keyframes?.length || linked) return upsertKf(anim, rel, value)
-  return { ...anim, value }
-}
-
-function snap1(v: number, targets: number[], tol: number): number {
-  let best = v
-  let bd = tol
-  for (const t of targets) {
-    const d = Math.abs(t - v)
-    if (d < bd) {
-      bd = d
-      best = t
-    }
-  }
-  return best
-}
-
-function windowDrag(
-  e: { clientX: number; clientY: number },
-  move: (dx: number, dy: number, ev: PointerEvent) => void,
-  done?: (moved: boolean) => void
-) {
-  const sx = e.clientX
-  const sy = e.clientY
-  let moved = false
-  const onMove = (ev: PointerEvent) => {
-    if (Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) > 3) moved = true
-    move(ev.clientX - sx, ev.clientY - sy, ev)
-  }
-  const onUp = () => {
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onUp)
-    window.removeEventListener('pointercancel', onUp)
-    done?.(moved)
-  }
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onUp)
-  window.addEventListener('pointercancel', onUp) // ends like pointerup: no pointerup follows a cancel
-}
 
 type Tool = 'edges' | MaskShapeType
 const DEFAULT_STAGE_ZOOM = 0.85
@@ -435,9 +374,13 @@ export function AnimEditor({ width }: { width: number }) {
     st.updateClip(clip.id, patchShapes([...shapesOf(f0.clip), newShape]))
     setSelShape(idx)
     windowDrag(e, (_dx, _dy, ev) => {
+      // st.project predates insertion. Re-read on every move to retain
+      // both the new shape and changes to any other masks.
+      const live = useEditor.getState()
+      if (live.projectSession !== st.projectSession) return
+      const f = findClip(live.project, clip.id)
+      if (!f || !shapesOf(f.clip)[idx]) return
       const b = toLayerUV(ev.clientX, ev.clientY)
-      const f = findClip(st.project, clip.id)
-      if (!f) return
       const arr = shapesOf(f.clip).map((s, j) =>
         j === idx
           ? {
@@ -449,7 +392,7 @@ export function AnimEditor({ width }: { width: number }) {
             }
           : s
       )
-      st.updateClip(clip.id, patchShapes(arr))
+      live.updateClip(clip.id, patchShapes(arr))
     })
   }
 
@@ -635,8 +578,7 @@ export function AnimEditor({ width }: { width: number }) {
     const st = useEditor.getState()
     const f = findClip(st.project, clip.id)
     if (!f) return
-    const reset = (a: Anim, def: number): Anim =>
-      a.keyframes?.length ? upsertKf(a, rel, def) : { ...a, value: def }
+    const reset = (a: Anim, def: number): Anim => resetValue(a, rel, def)
     if (mode === 'transform') {
       const tr = f.clip.transform
       st.updateClip(clip.id, {
@@ -670,18 +612,9 @@ export function AnimEditor({ width }: { width: number }) {
   }
 
   // mini-timeline ----------------------------------------------------------
-  const kfTimes = (defs: ParamDef[]) => {
-    const times: number[] = []
-    for (const p of defs) {
-      for (const kf of p.get(clip).keyframes ?? []) {
-        if (!times.some((x) => Math.abs(x - kf.time) < KF_EPS)) times.push(kf.time)
-      }
-    }
-    return times.sort((a, b) => a - b)
-  }
   const maskDefs = [...MASK_PARAMS, ...allShapeParams]
-  const rowT = kfTimes(transformDefs)
-  const rowM = kfTimes(maskDefs)
+  const rowT = keyTimes(transformDefs.map((p) => p.get(clip)))
+  const rowM = keyTimes(maskDefs.map((p) => p.get(clip)))
 
   const removeKfsAt = (defs: ParamDef[], time: number) => {
     push('hKeyframe')
@@ -756,16 +689,20 @@ export function AnimEditor({ width }: { width: number }) {
     windowDrag(
       e,
       (_dx, _dy, ev) => {
-        if (!pushed) {
-          push('hKeyframe')
-          pushed = true
-        }
         let nt = timeAtMini(ev.clientX, lane)
         const snapPx = (6 / lane.getBoundingClientRect().width) * miniSpan
         for (const s of [rel, 0, clip.duration]) {
           if (Math.abs(nt - s) < snapPx) nt = s
         }
-        if (Math.abs(nt - cur0) > 1e-6) {
+        if (Math.abs(nt - cur0) >= KF_EPS) {
+          // Crossing a neighbouring diamond must not pick it up on the
+          // next move. Leave its time occupied, but allow dragging past it.
+          const times = defs === transformDefs ? rowT : rowM
+          if (times.some((t) => Math.abs(t - tt) >= KF_EPS && Math.abs(t - nt) < KF_EPS)) return
+          if (!pushed) {
+            push('hKeyframe')
+            pushed = true
+          }
           retimeKfs(defs, cur0, nt)
           cur0 = nt
         }

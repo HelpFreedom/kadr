@@ -2991,6 +2991,8 @@ div.tr-error {
   border-top: 1px solid var(--c-line);
   background: var(--c-bg-0);
 }
+.st-candidates { display: block; max-height: 18vh; overflow-y: auto; }
+.st-candidates .st-dir { display: block; }
 .st-confirm .modal-actions { margin-top: var(--s3); }
 /* the project's own name is rarely distinguishing — the folder is */
 .st-path {

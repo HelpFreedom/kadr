@@ -148,7 +148,7 @@ export function openPreviewWindow(): boolean {
   }
   win.addEventListener('beforeunload', leave)
   win.addEventListener('pagehide', leave)
-  window.addEventListener('beforeunload', closeOnMainUnload)
+  window.addEventListener('pagehide', closeOnMainUnload)
   // backstop: a window destroyed without unloading (a hard kill) would
   // otherwise leave the button stuck in the "detached" state forever
   watchdog = window.setInterval(() => {
@@ -166,7 +166,7 @@ export function dockPreviewWindow(): void {
 function dock(closing: boolean): void {
   const w = usePopout.getState().win
   if (watchdog) { clearInterval(watchdog); watchdog = 0 }
-  window.removeEventListener('beforeunload', closeOnMainUnload)
+  window.removeEventListener('pagehide', closeOnMainUnload)
   if (w && leave) {
     w.removeEventListener('beforeunload', leave)
     w.removeEventListener('pagehide', leave)

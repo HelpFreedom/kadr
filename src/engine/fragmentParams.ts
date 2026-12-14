@@ -10,6 +10,7 @@
 import { create } from 'zustand'
 import type { FragmentParamDecl, FragmentParamValue } from '@shared/types'
 import { logError } from './log'
+import { activity } from './autosave'
 
 export const useFragmentParams = create<{ live: Record<string, Record<string, FragmentParamValue>> }>(() => ({
   live: {}
@@ -19,6 +20,22 @@ export const useFragmentParams = create<{ live: Record<string, Record<string, Fr
 const savedCache = new Map<string, Record<string, unknown>>()
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const pending = new Map<string, Promise<void>>()
+type Patch = Record<string, FragmentParamValue> | null
+const failed = new Map<string, { patch: Patch; error: unknown }>()
+let generation = 0
+
+export const hasPendingFragmentParams = () => !!(timers.size || pending.size || failed.size)
+
+/** Called after flushing the previous project, before opening the next one. */
+export function resetFragmentParams() {
+  generation++
+  for (const t of timers.values()) clearTimeout(t)
+  timers.clear()
+  pending.clear()
+  failed.clear()
+  savedCache.clear()
+  useFragmentParams.setState({ live: {} })
+}
 
 export const SAVE_DELAY_MS = 400
 
@@ -48,6 +65,7 @@ export function paramValues(fid: string, decl: Record<string, FragmentParamDecl>
  * edit of params.json by hand (or by Claude) since is not overwritten.
  */
 export function setParam(fid: string, name: string, value: FragmentParamValue) {
+  if (activity.switching) return
   const cur = useFragmentParams.getState().live[fid] ?? {}
   useFragmentParams.setState((s) => ({ live: { ...s.live, [fid]: { ...cur, [name]: value } } }))
   const t = timers.get(fid)
@@ -60,16 +78,21 @@ export function setParam(fid: string, name: string, value: FragmentParamValue) {
 
 /** Back to the declared defaults: the file is emptied, nothing stays live. */
 export async function resetParams(fid: string) {
+  if (activity.switching) return
   const t = timers.get(fid)
   if (t) { clearTimeout(t); timers.delete(fid) }
   useFragmentParams.setState((s) => ({ live: { ...s.live, [fid]: {} } }))
   await save(fid, null)
 }
 
-async function save(fid: string, patch: Record<string, FragmentParamValue> | null) {
+async function save(fid: string, patch: Patch) {
+  const current = generation
   const run = (pending.get(fid) ?? Promise.resolve()).then(async () => {
+    if (current !== generation) return
     try {
       const file = await window.kadr.fragmentParamsWrite(fid, patch)
+      if (current !== generation) return
+      failed.delete(fid)
       savedCache.set(fid, file)
       // What is live now equals the file. It stops being live only after the
       // pages have had time to reload the file (player page: 'kadr:params') —
@@ -78,7 +101,7 @@ async function save(fid: string, patch: Record<string, FragmentParamValue> | nul
       // on the file decides, so an edit of params.json by hand (or by Claude)
       // is not overridden by a value the editor still held.
       setTimeout(() => {
-        if (timers.has(fid)) return
+        if (current !== generation || timers.has(fid) || failed.has(fid)) return
         const live = { ...(useFragmentParams.getState().live[fid] ?? {}) }
         let changed = false
         for (const k of Object.keys(live)) {
@@ -87,6 +110,8 @@ async function save(fid: string, patch: Record<string, FragmentParamValue> | nul
         if (changed) useFragmentParams.setState((s) => ({ live: { ...s.live, [fid]: live } }))
       }, 2000)
     } catch (e) {
+      if (current !== generation) return
+      failed.set(fid, { patch, error: e })
       logError('параметры фрагмента', `${fid}: не удалось сохранить params.json`, e)
     }
   })
@@ -96,12 +121,27 @@ async function save(fid: string, patch: Record<string, FragmentParamValue> | nul
 }
 
 /** Write whatever is still waiting — before a render reads params.json. */
-export async function flushParamSaves() {
-  const due = [...timers.keys()]
-  for (const fid of due) {
-    clearTimeout(timers.get(fid)!)
-    timers.delete(fid)
-    await save(fid, { ...(useFragmentParams.getState().live[fid] ?? {}) })
+export async function flushParamSaves(needed?: ReadonlySet<string>) {
+  const current = generation
+  const wanted = (fid: string) => !needed || needed.has(fid)
+  for (;;) {
+    const due = [...timers.keys()].filter(wanted)
+    const writes: Promise<void>[] = []
+    for (const fid of due) {
+      clearTimeout(timers.get(fid)!)
+      timers.delete(fid)
+      writes.push(save(fid, { ...useFragmentParams.getState().live[fid] }))
+    }
+    for (const [fid, { patch }] of failed) {
+      if (wanted(fid) && !pending.has(fid)) writes.push(save(fid, patch))
+    }
+    await Promise.all([...writes, ...[...pending].filter(([fid]) => wanted(fid)).map(([, p]) => p)])
+    if (generation !== current) throw new Error('Проект сменился во время сохранения параметров')
+    for (const [fid, { error }] of failed) {
+      if (wanted(fid) && !timers.has(fid) && !pending.has(fid)) {
+        throw new Error(`${fid} — не удалось сохранить параметры фрагмента. ${String(error)}`)
+      }
+    }
+    if (![...timers.keys(), ...pending.keys()].some(wanted)) break
   }
-  await Promise.all([...pending.values()])
 }

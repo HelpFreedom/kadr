@@ -1,22 +1,29 @@
 # Kadr
 
-**AI-native, GPU-accelerated video editor — with Codex or Claude Code built into the timeline.**
+**A GPU-accelerated multitrack video editor with Codex and Claude Code built in.**
 
-[Русская версия →](README.md) · [Full feature guide (RU) →](FEATURES.md) · [Video →](https://www.youtube.com/watch?v=1RKRtRgzE24)
+[Русский](README.md) · [Getting started](#getting-started) · [Feature guide (RU)](FEATURES.md) · [Video](https://www.youtube.com/watch?v=1RKRtRgzE24) · [Support Kadr](https://boosty.to/triangle_black/)
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL_3.0-blue.svg)](LICENSE)
 
+You and your assistant work on the same timeline. Select a range, open
+the AI panel and ask for animated captions. Watch the result in the preview,
+then adjust the timing, styling and position by hand. You can also edit
+without connecting an assistant.
+
 ![Kadr demo](demo.gif)
 
-Kadr is a multi-track video editor (Electron + React + TypeScript) built
-around one idea: *an AI agent should be able to edit video next to you, on
-the same timeline, with the same tools.* Press “AI”, choose an assistant, type “add animated
-captions to this part”, watch it happen live in the preview.
+## What's new in [0.9.0](https://github.com/HelpFreedom/kadr/releases/tag/v0.9.0)
+
+- **Saving.** Kadr prompts you to save edits before closing or switching projects. Save As copies fragment sources and `kadr-lib` into the new folder. Video and audio still use their original paths.
+- **Export.** Kadr replaces the destination only after the new file is complete. Cancel before that point and the previous version stays on disk.
+- **Editing and audio.** Deleting a range leaves a gap and skips locked tracks. Beat and envelope analysis now run in a background worker.
+- **Scripting.** `kadr_state` now sends pages and moves repeated clip settings into `clipDefaults`. [How to read a response](#mcp-090).
 
 ## Highlights
 
 - 🎬 **Real multi-track editing** — video/audio/text tracks, trimming,
-  looping, fades, linked AV clips, ripple delete, full undo history.
+  looping, fades, linked AV clips, range deletion, undo and redo.
   Clip speed from ×0.02 to ×100 by Ctrl-dragging **either** clip edge
   (the left one anchors the right boundary), snapping to round
   multipliers and to neighbouring clips' edges, with a live ×N badge.
@@ -116,22 +123,18 @@ captions to this part”, watch it happen live in the preview.
   and a timeline scrollbar you can actually grab — with a minimum thumb
   size, because at high zoom on a 15-minute project it used to degenerate
   into a single pixel.
-- 🧰 **Session log and storage panel** — two unobtrusive topbar buttons.
-  The log says what actually failed (twenty places used to report only to
-  the console), lives in memory only and dies with the window. Storage
-  shows what the editor has left on disk and splits it into rebuildable
-  (proxies, decoded intermediates, fragment renders — cleanable by type
-  and by project) and referenced (reversed clips, downloads, voice-overs),
-  which is never offered up to a cheerful one-click delete. Wipe the
-  proxies, open the project a year later — it picks them back up.
-- ⚛️ **Remotion fragments** — programmable React/TSX motion graphics as
-  timeline clips. Live preview with hot reload (no renders while
-  iterating!), automatic pixel-capture mode when you put GL effects, 3D or
-  transitions on a fragment, and exactly **one** real render at export
-  (content-hash cached). Fragment sources live **in the project folder**,
-  so a project travels with its graphics. A fragment render reports both of
-  its phases (frames and encoding) and really stops on Cancel, with its
-  whole process tree. Each fragment plays in a process of its own and loads
+- 🧰 **Session log and storage.** The log shows errors from the current
+  session. Before cleanup Kadr checks the open document, undo and redo
+  history, recent projects and their autosaves. Review the list if other
+  projects share these files. Files that cannot be rebuilt go to the
+  system trash. Removing a fragment from the timeline is undoable and
+  leaves its source files on disk.
+- ⚛️ **Remotion fragments** are timeline clips built with React and TSX.
+  The preview reloads as you edit. GL effects, 3D and transitions trigger
+  pixel capture automatically. Fragment sources live in the project folder.
+  Export renders the frames it needs and reuses matching cached renders.
+  You can follow both rendering and encoding progress. Cancel stops the
+  entire render process tree. Each fragment plays in its own process and loads
   only its own code, and 3D draws on demand at the size it is shown: the
   next scene's first frame arrives in 42–76 ms instead of 2.3 s, and
   snapshots of heavy 3D are no longer empty. A **project library**
@@ -209,15 +212,11 @@ captions to this part”, watch it happen live in the preview.
   H.264 intermediate. A real 11-minute project full of transparent
   fragments now exports in **13 minutes instead of hours** (58 fps at
   1080p60).
-- 🛟 **Quality-of-life** — background 540p preview proxies, autosave every
-  5 minutes (atomic, skipped during exports/AI sessions), an
-  unsaved-changes indicator with “✓ Saved” feedback, self-healing after
-  hard closes (no lingering processes), effect & pose presets shared
-  across projects, RU/EN interface.
-- 🔒 **Updated editor and fragment dependencies** — Electron 44 / Chromium 152,
-  Vite 7.3.8 and Remotion 4.0.548 (thanks to
-  [@Antony-hash512](https://github.com/Antony-hash512) for
-  [issue #1](https://github.com/HelpFreedom/kadr/issues/1)).
+- 🛟 **Autosave** checks for changes every five minutes, even with the AI
+  panel open. It pauses during export, project switches and voice checks.
+  Open the `.autosave.kadr` file to recover your work.
+- **Stack** — Electron 44, React, TypeScript, Vite 7.3.8 and Remotion 4.0.548
+  ([dependency update](https://github.com/HelpFreedom/kadr/issues/1)).
 
 ## Requirements
 
@@ -239,9 +238,13 @@ Electron 44 supports x64 and ARM64 on Linux.
 
 ```bash
 git clone https://github.com/HelpFreedom/kadr.git && cd kadr
-npm install
+npm ci
 npm run dev
 ```
+
+The embedded terminal uses the native `node-pty` module. For npm 12,
+the project enables its build script only for version 1.1.0 from `package-lock.json`.
+On Linux, install Python 3, make and a C++ compiler first.
 
 The first use of fragments updates the standard dependencies in an existing workspace. The first export after the update renders the fragments it needs again. Put custom render settings in the workspace's `remotion.config.ts`.
 
@@ -269,10 +272,10 @@ server with its own set of tools:
 
 | Tool | What it does |
 |---|---|
-| `kadr_state` | full live project: tracks, clips, asset paths, transcripts, presets |
+| `kadr_state` | a page of the live project with tracks, clips, asset paths and presets |
 | `kadr_eval` | run JS against the editor API (every edit lands in undo history) |
 | `kadr_snapshot` | render the frame to a PNG — the agent's eyes: it sees what you see |
-| `kadr_export` | render the project or a range and wait for the file |
+| `kadr_export` | export the whole project or provide both `start` and `end` in seconds |
 | `kadr_transcribe` | local Whisper over a file or a timeline range |
 | `kadr_fragment_create` | scaffold a Remotion composition as a timeline clip |
 | `kadr_neon_wave` | an audio-reactive wave over a range |
@@ -292,17 +295,49 @@ server with its own set of tools:
 | `kadr_voice_learn` | report the labelled corpus, and retrain only on explicit confirmation |
 | `kadr_review_begin` · `kadr_review_frames` · `kadr_review_submit` | for the critic subagent only: open a round, render its frames, hand in the verdict |
 
-The killer loop: Claude creates a fragment, edits its TSX with normal file
-tools, and vite hot-reloads it into your preview in ~2 seconds — you give
-feedback in plain language, no rendering until the final export.
+<a id="mcp-090"></a>
+
+### Reading project state over MCP in 0.9.0
+
+With the default compact `kadr_state` response, restore each clip using
+the defaults from its own page. Explicit clip values take precedence.
+
+```js
+const tracks = reply.project.tracks.map(track => ({
+  ...track,
+  clips: track.clips.map(clip => ({ ...reply.clipDefaults, ...clip }))
+}))
+```
+
+Use `{"mode":"full"}` to keep every field on each clip.
+**Both modes use pages.** Pass `page.nextOffset` as the next `offset`
+with the same filters until it is `null`. The default `limit` is 200 per
+list, capped at 1000. A page may be smaller. The `trackId`, `clipIds`,
+`start` and `end` filters apply only to tracks and clips.
+[Details in Russian](FEATURES.md#kadr_state).
+
+The scripting API rejects `openProject(path)` when there are unsaved
+changes. Check that `await window.kadrEditor.saveProject()` returned `true`
+before switching projects.
 
 ## Testing
 
-E2E tests drive the real app over the Chrome DevTools Protocol:
+```bash
+npm run typecheck
+npm run build
+```
+
+E2E tests control the real editor over the Chrome DevTools Protocol.
+They can replace your project or close the window. Use an isolated profile
+with an empty project. For example, open two terminals in the Kadr folder.
 
 ```bash
-npx electron-vite dev -- --remote-debugging-port=9777   # terminal 1
-node scripts/e2e13.mjs                                  # terminal 2 (etc.)
+# Terminal 1
+test_dir=$(mktemp -d) || exit 1
+KADR_USER_DATA="$test_dir/profile" KADR_FRAGMENTS_DIR="$test_dir/fragments" \
+  npm run dev -- --remoteDebuggingPort 9777
+# Terminal 2
+node scripts/e2e58.mjs
 ```
 
 They cover transitions, glow, presets, proxies, export fidelity
@@ -323,9 +358,18 @@ uses, every frame checked by pixels (e2e52), and the critic end to end —
 the session's flags, the hook, review → verification → refusal over the
 real MCP bridge, without a single API request (e2e53).
 
-Fourteen more checks run without the app and without the network:
+Tests `e2e54`–`e2e58` cover export cleanup, capture windows, editing a
+selection, unsaved changes and background audio analysis.
+
+Selected checks that run without the app
 
 ```bash
+node scripts/check-project-integrity.mjs
+node scripts/check-export-integrity.mjs
+node scripts/check-fragment-integrity.mjs --ffmpeg
+node scripts/check-editing.mjs
+node scripts/check-state-pages.mjs
+node scripts/check-voice-integrity.mjs
 node scripts/check-envelope.mjs   # loudness envelope (Blender's Bake Sound)
 node scripts/check-ttstext.mjs    # cutting long text at real boundaries
 node scripts/check-proxy.mjs      # which proxy is used, and how Chromium is told
@@ -354,9 +398,8 @@ it acts.
 
 ## Authors
 
-- **Black Triangle** — repository owner: direction, acceptance, and all of
-  the editing and audio expertise behind the features.
-- **Codex** (OpenAI) — embedded Codex integration, proxy verification and documentation.
+- **[Black Triangle](https://github.com/HelpFreedom)** — repository owner and project creator, editing and audio.
+- **Codex** (OpenAI) — development, testing and documentation.
 
 ## License
 

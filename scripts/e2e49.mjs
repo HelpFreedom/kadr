@@ -206,7 +206,7 @@ export const fragment = { component: F, meta }
   if (r?.path) renders.push(r.path)
   check('the turntable renders through remotion (kit + model through webpack)', !!r?.path && existsSync(r.path), JSON.stringify(r))
 } finally {
-  for (const f of made) await ed.ev(`window.kadr.fragmentDelete('${f}').then(() => 1, () => 0)`).catch(() => {})
+  for (const f of made) await ed.ev(`window.kadrEditor.deleteFragment('${f}').then(() => 1, () => 0)`).catch(() => {})
   for (const p of renders) rmSync(p, { force: true })
   rmSync(DIR, { recursive: true, force: true })
   ed.close()

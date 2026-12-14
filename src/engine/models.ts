@@ -20,20 +20,24 @@ const projectDir = () => {
   return p ? dirOf(p) : null
 }
 
+let refreshVersion = 0
+
 /** Re-read the project's models (after an import, on open). */
 export async function refreshModels(): Promise<void> {
+  const request = ++refreshVersion
+  const { projectSession } = useEditor.getState()
   const dir = projectDir()
   if (!dir) { useModelsUi.setState({ models: [], forDir: null }); return }
+  if (useModelsUi.getState().forDir !== dir) useModelsUi.setState({ models: [], forDir: dir })
   const models = await window.kadr.modelList(dir).catch(() => [])
+  if (request !== refreshVersion || useEditor.getState().projectSession !== projectSession || projectDir() !== dir) return
   useModelsUi.setState({ models, forDir: dir })
 }
 
 /** Keep the list in step with the open project. */
 export function wireModels() {
-  let last: string | null = null
-  useEditor.subscribe((s) => {
-    if (s.projectPath === last) return
-    last = s.projectPath
+  useEditor.subscribe((s, prev) => {
+    if (s.projectPath === prev.projectPath && s.projectSession === prev.projectSession) return
     void refreshModels()
   })
 }
@@ -43,27 +47,34 @@ export function wireModels() {
  * models live next to it and fragments import them from there.
  */
 export async function importModels(paths: string[], opts: { budget?: number; name?: string } = {}): Promise<ModelInfo[]> {
+  const { projectSession } = useEditor.getState()
   const dir = projectDir()
   if (!dir) throw new Error('3D-модели хранятся в папке проекта (kadr-lib/models) — сначала сохраните проект')
+  const current = () => useEditor.getState().projectSession === projectSession && projectDir() === dir
   const out: ModelInfo[] = []
+  let pending = paths.length
   useModelsUi.setState((s) => ({ busy: s.busy + paths.length }))
   try {
     for (const p of paths) {
+      if (!current()) return []
       try {
         const info = await window.kadr.modelImport(p, dir, { budget: opts.budget, name: paths.length === 1 ? opts.name : undefined })
+        if (!current()) return []
         out.push(info)
         logInfo('3D', `${info.name}: ${info.sizeMm.map((x) => Math.round(x)).join(' × ')} мм, ${info.parts.length} дет., ${info.trianglesIn} → ${info.trianglesOut} треуг.`)
       } catch (e) {
         logError('3D', `${p}: ${String((e as Error)?.message ?? e)}`)
         if (paths.length === 1) throw e
       } finally {
+        pending--
         useModelsUi.setState((s) => ({ busy: s.busy - 1 }))
       }
     }
   } finally {
-    await refreshModels()
+    if (pending) useModelsUi.setState((s) => ({ busy: s.busy - pending }))
+    if (current()) await refreshModels()
   }
-  return out
+  return current() ? out : []
 }
 
 /** The TSX of a turntable around a model: a print-layer reveal, then a slow orbit — on Kadr's kit. */
@@ -119,6 +130,9 @@ export async function insertModelFragment(name: string, opts: { start?: number; 
   const st = useEditor.getState()
   const start = opts.start ?? st.playhead
   const f = await createFragment({ name: `3d-${name}`, start, end: start + (opts.duration ?? 6), transparent: false })
+  if (useEditor.getState().projectSession !== st.projectSession || useEditor.getState().projectPath !== st.projectPath) {
+    throw new Error('Проект сменился за время подготовки модели')
+  }
   await window.kadr.writeTextFile(f.entry, modelFragmentTsx(name))
   return f
 }
@@ -139,6 +153,7 @@ export async function prepareForFragment(assetId: string, opts: { maxSide?: numb
   }
   try {
     const r = await window.kadr.fragmentMedia(a.path, dir, { maxSide: opts.maxSide ?? Math.max(st.project.width, st.project.height) })
+    if (useEditor.getState().projectSession !== st.projectSession || projectDir() !== dir) return null
     const line = `import clip from '${r.import}'`
     try { await navigator.clipboard.writeText(line) } catch { /* no clipboard: the log has it */ }
     logInfo('для фрагмента', `${a.name} → ${r.import}${r.hdr ? ` (HDR ${r.hdr.toUpperCase()} → SDR)` : ''}${r.cached ? ', уже было' : ''} — строка импорта скопирована: ${line}`)

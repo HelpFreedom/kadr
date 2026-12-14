@@ -353,7 +353,7 @@ export function DefectsDialog() {
                         setPruning('busy')
                         setError('')
                         try {
-                          const done = await pruneVoiceVersions()
+                          const done = await pruneVoiceVersions(versions?.files.map(f => f.path))
                           setFreed({ removed: done.removed ?? 0, bytes: done.bytes })
                           // пересчитываем заново, а не показываем удалённое:
                           // строка «версий: 8» после удаления восьми — враньё

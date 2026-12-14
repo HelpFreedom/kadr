@@ -362,7 +362,11 @@ async function parseGLTF(buf: Buffer, path: string, fallbackName: string): Promi
   }
   const I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
   const scene = json.scenes?.[json.scene ?? 0]
-  const roots: number[] = scene?.nodes ?? json.nodes?.map((_: unknown, i: number) => i) ?? []
+  // When no scene was provided the nodes still form a hierarchy. Starting
+  // at every node would draw a child twice, once without its parent matrix.
+  const nodes: { children?: number[] }[] = json.nodes ?? []
+  const children = new Set(nodes.flatMap((n) => n.children ?? []))
+  const roots: number[] = scene ? scene.nodes ?? [] : nodes.map((_, i) => i).filter((i) => !children.has(i))
   for (const r of roots) visit(r, I)
   if (!parts.length) throw new Error('glTF: нет треугольных сеток')
   return parts

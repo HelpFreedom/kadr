@@ -5,8 +5,8 @@ import type {
 } from '@shared/types'
 import { useEditor, uid } from '@/state/store'
 import { dirOf, baseOf } from '@shared/paths'
-import { overlapFades } from './player'
-import { evalAnim, gainCurveField } from './anim'
+import { collectRangeAudio } from './audioSegments'
+export { collectRangeAudio, type RangeAudioFilter } from './audioSegments'
 
 // ------------------------------------------------------------------ SRT
 
@@ -166,69 +166,6 @@ export function cuesToTxt(cues: SubCue[]): string {
   return cues.map((c) => c.text.trim()).join('\n')
 }
 
-// ------------------------------------------------- audio collection (range)
-
-/**
- * Everything audible in [start, end), as ffmpeg mix segments shifted so the
- * mixdown starts at 0 — the same flattening exports use.
- */
-export interface RangeAudioFilter {
-  /** only these tracks contribute (the neon-wave "one track" mode) */
-  trackIds?: string[]
-  /** only these clips contribute (beats of one music clip) */
-  clipIds?: string[]
-}
-
-export function collectRangeAudio(
-  project: Project,
-  start: number,
-  end: number,
-  filter?: RangeAudioFilter
-): AudioSegment[] {
-  const segs: AudioSegment[] = []
-  for (const track of project.tracks) {
-    if (track.muted) continue
-    if (filter?.trackIds && !filter.trackIds.includes(track.id)) continue
-    for (const clip of track.clips) {
-      if (clip.kind !== 'media' || clip.muted) continue
-      if (filter?.clipIds && !filter.clipIds.includes(clip.id)) continue
-      const asset = project.assets.find((a) => a.id === clip.assetId)
-      if (!asset?.hasAudio) continue
-      const speed = clip.speed || 1
-      const span = Math.max(0.05, asset.duration - clip.inPoint)
-      const from = Math.max(clip.start, start)
-      const to = Math.min(clip.start + clip.duration, end)
-      if (to - from < 0.001) continue
-      const gain = evalAnim(clip.gain, 0) * track.gain
-      const { fadeIn, fadeOut } = overlapFades(track, clip)
-      let local = from - clip.start
-      const localEnd = to - clip.start
-      while (local < localEnd - 0.001) {
-        const srcOff = (local * speed) % span
-        const untilWrap = (span - srcOff) / speed
-        const segDur = Math.min(untilWrap, localEnd - local)
-        const fiLocal = local < fadeIn ? Math.min(fadeIn - local, segDur) : 0
-        const tail = clip.duration - (local + segDur)
-        const foLocal = tail < fadeOut ? Math.min(fadeOut - tail, segDur) : 0
-        segs.push({
-          path: asset.path,
-          inPoint: clip.inPoint + srcOff,
-          duration: segDur * speed,
-          start: clip.start + local - start,
-          gain,
-          speed,
-          fadeIn: fiLocal,
-          fadeOut: foLocal,
-          // keyframed gain, as the preview plays it (kadr#41)
-          ...gainCurveField(clip.gain, track.gain, local, segDur)
-        })
-        local += segDur
-      }
-    }
-  }
-  return segs
-}
-
 /** Tracks that contribute at least one audible segment to [start, end). */
 export function audibleTracksInRange(project: Project, start: number, end: number): Track[] {
   return project.tracks.filter(
@@ -260,23 +197,13 @@ export interface TranscribeFlowResult {
 
 const sanitize = (s: string) => s.replace(/[^\p{L}\p{N}._ -]/gu, '').trim() || 'transcript'
 
-/** Pick a free path: base.srt, base.1.srt, base.2.srt… (don't clobber). */
-async function freePath(base: string, ext: string, takenOk: string[]): Promise<string> {
-  for (let i = 0; i < 100; i++) {
-    const p = i === 0 ? `${base}.${ext}` : `${base}.${i}.${ext}`
-    if (takenOk.includes(p)) return p // re-transcription of the same doc — overwrite
-    if ((await window.kadr.statFile(p)) === null) return p
-  }
-  return `${base}.${Date.now()}.${ext}`
-}
-
 /**
  * Transcribe an asset or a timeline range: mixdown → whisper → SRT + TXT
  * next to the (dominant) source media, registered as project text docs.
  */
 export async function transcribeFlow(opts: TranscribeFlowOpts): Promise<TranscribeFlowResult> {
   const st = () => useEditor.getState()
-  const project = st().project
+  const { project, projectSession } = st()
   const model = opts.model || 'large-v3'
   const language = opts.language || 'auto'
 
@@ -322,11 +249,17 @@ export async function transcribeFlow(opts: TranscribeFlowOpts): Promise<Transcri
   })
 
   const cues = segmentsToCues(result.segments, cueOffset, opts.maxWords ?? 3)
-  const known = (st().project.texts ?? []).map((t) => t.path)
-  const srtPath = await freePath(`${baseDir}/${baseName}`, 'srt', known)
-  const txtPath = await freePath(`${baseDir}/${baseName}`, 'txt', known)
-  await window.kadr.writeTextFile(srtPath, cuesToSrt(cues))
-  await window.kadr.writeTextFile(txtPath, cuesToTxt(cues))
+  const checkProject = () => {
+    if (st().projectSession !== projectSession ||
+        (assetId && !st().project.assets.some(a => a.id === assetId))) {
+      throw new Error('Проект или исходник изменился за время распознавания')
+    }
+  }
+  checkProject()
+  const { srtPath, txtPath } = await window.kadr.writeTranscriptPair(
+    `${baseDir}/${baseName}`, cuesToSrt(cues), cuesToTxt(cues)
+  )
+  checkProject()
 
   const mkDoc = (path: string, format: 'srt' | 'txt'): TextDoc => ({
     id: uid(),

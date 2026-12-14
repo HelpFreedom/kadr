@@ -199,6 +199,15 @@ class PhraseFinder:
             if nx is not None:
                 last = nx
 
+        # Missing sentence boundaries must never silently select the entire
+        # recording for a short piece of text. Keep a listenable span, but
+        # invalidate the script selection so neither driver can splice it.
+        if any(s not in self.sent_times for s in (first, last)):
+            return {'t0': round(max(0.0, min(a0, self.duration)), 3),
+                    't1': round(min(self.duration, max(a1, a0 + 0.001)), 3),
+                    'sentFrom': first, 'sentTo': last, 'wordFrom': -1, 'wordTo': -1,
+                    'cut': ['fallback', 'fallback']}
+
         prev_s, next_s = self._prev(first), self._next(last)
         fb, lb = self.sent_times.get(first), self.sent_times.get(last)
 

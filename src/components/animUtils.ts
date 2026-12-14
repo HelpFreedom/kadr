@@ -3,15 +3,24 @@ import { useLayoutEffect, useState } from 'react'
 import type { Anim, Easing, Keyframe } from '@shared/types'
 import { evalAnim } from '@/engine/anim'
 
-export const KF_EPS = 0.02
+// Key times are free (subframe) positions in seconds. Only merge floating
+// point noise here. A 20 ms tolerance conflated adjacent frames at 60/120 fps.
+// Mouse snapping uses a separate distance in pixels.
+export const KF_EPS = 1e-6
 
-export function sortedKfs(a: Anim): Keyframe[] {
-  return [...(a.keyframes ?? [])].sort((x, y) => x.time - y.time)
+/** Merge keys on different parameters for the two mini-timelines. */
+export function keyTimes(anims: Anim[]): number[] {
+  const times = anims.flatMap((a) => (a.keyframes ?? []).map((k) => k.time)).sort((a, b) => a - b)
+  const result: number[] = []
+  for (const t of times) {
+    if (!result.length || t - result[result.length - 1] >= KF_EPS) result.push(t)
+  }
+  return result
 }
 
 export function upsertKf(a: Anim, time: number, value: number, easing: Easing = 'linear'): Anim {
   const existing = a.keyframes?.find((k) => Math.abs(k.time - time) < KF_EPS)
-  const kfs = sortedKfs(a).filter((k) => Math.abs(k.time - time) >= KF_EPS)
+  const kfs: Keyframe[] = (a.keyframes ?? []).filter((k) => Math.abs(k.time - time) >= KF_EPS)
   kfs.push({ time, value, easing: existing?.easing ?? easing })
   kfs.sort((x, y) => x.time - y.time)
   return { ...a, keyframes: kfs }

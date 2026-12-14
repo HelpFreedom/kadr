@@ -123,6 +123,7 @@ export interface AddSoundResult {
  * ("impact/impactSoft_medium_001.ogg") or a MusicEntry.id (its file name).
  */
 export async function addSound(id: string, opts: AddSoundOpts = {}): Promise<AddSoundResult> {
+  const session = useEditor.getState().projectSession
   const L = await loadSoundLibrary()
   const sfx = L.sfx.find((s) => s.id === id)
   const music: MusicEntry | undefined = sfx ? undefined : L.music.find((m) => m.id === id)
@@ -131,6 +132,7 @@ export async function addSound(id: string, opts: AddSoundOpts = {}): Promise<Add
   const st = useEditor.getState()
   const existing = st.project.assets.find((a) => a.path === entry.path)
   const asset = existing ?? (await window.kadr.probeMedia(entry.path)).asset
+  if (session !== useEditor.getState().projectSession) throw new Error('Открыт другой проект')
   const label = music ? music.name : id.split('/').pop()!.replace(/\.[a-z0-9]+$/i, '')
   const at = opts.at ?? st.playhead
   const hit = sfx && opts.alignHit !== false ? sfx.hit : 0

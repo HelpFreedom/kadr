@@ -4,6 +4,7 @@
 import { create } from 'zustand'
 import type { MediaAsset } from '@shared/types'
 import { useEditor } from '@/state/store'
+import { useSaveUi } from '@/state/saveUi'
 import { chromiumCanDecode } from './codecs'
 
 /** sources at or above this short-side size get a preview proxy */
@@ -26,84 +27,103 @@ export function wantsProxy(a: MediaAsset): boolean {
   return Math.min(a.width, a.height) >= PROXY_MIN_SIDE
 }
 
-const inflight = new Set<string>()
+// A new project object (Undo, marker drag, clip edit) does not imply new
+// sources. Never put waveforms or thumbnails into this comparison.
+function sameSource(a: MediaAsset, b?: MediaAsset): boolean {
+  return !!b && a.path === b.path && a.kind === b.kind && a.duration === b.duration &&
+    a.width === b.width && a.height === b.height && a.codec === b.codec &&
+    a.hasAlpha === b.hasAlpha && a.hdr === b.hdr && a.rotation === b.rotation
+}
 
-/**
- * Kick off proxy builds for every heavy asset. Safe to call repeatedly: an
- * already-built proxy resolves instantly from the main-process cache, which
- * also re-creates proxies referenced by old projects but wiped from disk.
- */
-export function ensureProxies() {
-  const st = useEditor.getState()
-  for (const a of st.project.assets) {
-    if (!wantsProxy(a) || inflight.has(a.id)) continue
-    // A proxy the project remembers but the disk no longer has — the storage
-    // panel wiped it, or a cleanup did. Clear the reference FIRST: the pool
-    // then decodes the original on the very next draw instead of pointing a
-    // <video> at a missing file, and the rebuild below sets the path again.
-    // Without this the clip stays black, because the rebuilt proxy lands under
-    // the SAME name, nothing in the store changes, and the failed element is
-    // never told to reload.
-    if (a.proxyPath) {
-      const proxyPath = a.proxyPath
-      void window.kadr.statFile(proxyPath).then((mtime) => {
-        if (mtime !== null) return
-        const cur = useEditor.getState().project.assets.find((x) => x.id === a.id)
-        if (cur?.proxyPath === proxyPath) {
-          useEditor.getState().updateAsset(a.id, { proxyPath: undefined })
-        }
-      })
-    }
-    inflight.add(a.id)
-    useProxyProgress.setState((s) => ({ jobs: { ...s.jobs, [a.id]: 0 } }))
-    ;(async () => {
-      // assets saved before codec/hasAlpha existed: re-probe once so alpha
-      // sources stop getting (and keeping) an H.264 proxy that bakes the
-      // transparency into a solid background
-      let { codec, hasAlpha } = a
-      if (a.kind === 'video' && codec === undefined) {
-        const fresh = (await window.kadr.probeMedia(a.path)).asset
-        codec = fresh.codec
-        hasAlpha = fresh.hasAlpha
-        useEditor.getState().updateAsset(a.id, { codec, hasAlpha: !!hasAlpha })
-      }
-      return window.kadr.requestProxy(a.path, a.duration, { alpha: !!hasAlpha, codec })
-    })()
-      .then((proxyPath) => {
-        const cur = useEditor.getState().project.assets.find((x) => x.id === a.id)
-        if (cur && cur.proxyPath !== proxyPath) {
-          useEditor.getState().updateAsset(a.id, { proxyPath })
-        }
-      })
-      .catch(() => { /* preview keeps decoding the original */ })
-      .finally(() => {
-        inflight.delete(a.id)
-        useProxyProgress.setState((s) => {
-          const jobs = { ...s.jobs }
-          delete jobs[a.id]
-          return { jobs }
-        })
-      })
+const inflight = new Map<string, { asset: MediaAsset; session: number }>()
+
+// Rebuilding preview data is not a user edit. Follow a clean document only,
+// never clearing changes made while the job was running.
+function updateMetadata(id: string, patch: Pick<MediaAsset, 'proxyPath' | 'codec' | 'hasAlpha'>) {
+  const before = useEditor.getState()
+  before.updateAsset(id, patch)
+  const after = useEditor.getState()
+  if (before.project === useSaveUi.getState().savedProject && before.projectSession === after.projectSession &&
+      before.project.tracks === after.project.tracks && before.project.markers === after.project.markers) {
+    useSaveUi.setState({ savedProject: after.project })
   }
 }
 
+async function prepare(a: MediaAsset, session: number) {
+  const job = { asset: a, session }
+  const current = () => {
+    const s = useEditor.getState()
+    if (session !== s.projectSession || inflight.get(a.id) !== job) return
+    const cur = s.project.assets.find(x => x.id === a.id)
+    return cur && sameSource(job.asset, cur) ? cur : undefined
+  }
+  inflight.set(a.id, job)
+  useProxyProgress.setState(s => ({ jobs: { ...s.jobs, [a.id]: 0 } }))
+  try {
+    // Clear a missing path before rebuilding even if it will have the same
+    // name, so the pool discards and reloads its broken video element.
+    if (a.proxyPath && await window.kadr.statFile(a.proxyPath) === null) {
+      if (current()?.proxyPath === a.proxyPath) updateMetadata(a.id, { proxyPath: undefined })
+    }
+    if (!current()) return
+    if (a.codec === undefined) {
+      const { codec, hasAlpha } = (await window.kadr.probeMedia(a.path)).asset
+      if (!current()) return
+      const patch = { codec, hasAlpha: !!hasAlpha }
+      job.asset = { ...a, ...patch }
+      updateMetadata(a.id, patch)
+    }
+    const proxyPath = await window.kadr.requestProxy(a.path, a.duration, {
+      alpha: !!job.asset.hasAlpha, codec: job.asset.codec
+    })
+    const cur = current()
+    if (cur && cur.proxyPath !== proxyPath) updateMetadata(a.id, { proxyPath })
+  } catch {
+    // The preview keeps decoding the original.
+  } finally {
+    if (inflight.get(a.id) === job) {
+      inflight.delete(a.id)
+      useProxyProgress.setState(s => {
+        const jobs = { ...s.jobs }
+        delete jobs[a.id]
+        return { jobs }
+      })
+    }
+  }
+}
+
+function refresh(previous?: Map<string, MediaAsset>) {
+  const { project, projectSession } = useEditor.getState()
+  for (const a of project.assets) {
+    const old = previous?.get(a.id)
+    if (old && (old === a || (sameSource(a, old) && old.proxyPath === a.proxyPath))) continue
+    if (!wantsProxy(a)) continue
+    const job = inflight.get(a.id)
+    if (job && job.session === projectSession && sameSource(a, job.asset)) continue
+    void prepare(a, projectSession)
+  }
+}
+
+/** Explicit revalidation after storage cleanup, including remembered paths. */
+export function ensureProxies() { refresh() }
+
 let wired = false
 
-/** Subscribe once: new assets (import or project open) get proxies queued. */
 export function wireProxies() {
   if (wired) return
   wired = true
   window.kadr.onProxyProgress(({ path, progress }) => {
-    const a = useEditor.getState().project.assets.find((x) => x.path === path)
-    if (a && inflight.has(a.id)) {
-      useProxyProgress.setState((s) => ({ jobs: { ...s.jobs, [a.id]: progress } }))
+    const s = useEditor.getState()
+    const a = s.project.assets.find(x => x.path === path)
+    const job = a && inflight.get(a.id)
+    if (a && job?.session === s.projectSession && job.asset.path === path) {
+      useProxyProgress.setState(p => ({ jobs: { ...p.jobs, [a.id]: progress } }))
     }
   })
-  let lastAssets: unknown = null
-  useEditor.subscribe((s) => {
-    if (s.project.assets !== lastAssets) {
-      lastAssets = s.project.assets
-      ensureProxies()
+  useEditor.subscribe((s, prev) => {
+    if (s.projectSession !== prev.projectSession) ensureProxies()
+    else if (s.project.assets !== prev.project.assets) {
+      refresh(new Map(prev.project.assets.map(a => [a.id, a])))
     }
   })
   ensureProxies()

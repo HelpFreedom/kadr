@@ -10,7 +10,8 @@
 // here has no zscale — is in shared/hdr.ts (checked by scripts/check-hdr.mjs).
 import { app } from 'electron'
 import { promises as fs, statSync } from 'fs'
-import { join } from 'path'
+import { join, resolve } from 'path'
+import { createHash, randomUUID } from 'crypto'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { FFPROBE, FFMPEG, runStream } from './ffmpeg'
@@ -46,7 +47,7 @@ export async function hdrLut(kind: HdrKind): Promise<string> {
   const path = join(dir, `${kind}-to-sdr709-v${HDR_VERSION}.cube`)
   try { await fs.access(path); return path } catch { /* build it */ }
   await fs.mkdir(dir, { recursive: true })
-  const tmp = `${path}.part-${process.pid}`
+  const tmp = `${path}.part-${randomUUID()}`
   await fs.writeFile(tmp, hdrCube(kind, LUT_SIZE))
   await fs.rename(tmp, path)
   return path
@@ -62,17 +63,38 @@ export async function hdrLut(kind: HdrKind): Promise<string> {
  * <project>/kadr-lib/media/<name>.mp4 — imported in the fragment as
  * '@lib/media/<name>.mp4'. Rebuilt only when the source changed.
  */
+const mediaWrites = new Map<string, Promise<unknown>>()
+
 export async function fragmentMedia(src: string, projectDir: string, opts: { name?: string; maxSide?: number } = {},
   onProgress?: (p: number) => void): Promise<{ path: string; import: string; cached: boolean; hdr: HdrKind | null }> {
   if (!projectDir) throw new Error('видео для фрагментов хранится в папке проекта (kadr-lib/media) — сначала сохраните проект')
-  const st = statSync(src)
-  const base = (opts.name ?? src.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, ''))
+  const slug = (opts.name ?? src.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, ''))
     .normalize('NFKD').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'clip'
   const dir = join(projectDir, 'kadr-lib', 'media')
   await fs.mkdir(dir, { recursive: true })
+  // Keep existing imports working. A different source with the same slug
+  // (including every Cyrillic-only name) must never replace that file.
+  let base = `${slug}-${createHash('sha256').update(resolve(src)).digest('hex').slice(0, 16)}`
+  try {
+    const legacy = JSON.parse(await fs.readFile(join(dir, `${slug}.source.json`), 'utf8'))
+    if (legacy.source === src) base = slug
+  } catch { /* no legacy import for this source */ }
+  const key = resolve(dir, base)
+  const write = (mediaWrites.get(key) ?? Promise.resolve()).catch(() => {}).then(() =>
+    prepareMedia(src, dir, base, opts.maxSide, onProgress))
+  mediaWrites.set(key, write)
+  try {
+    return await write
+  } finally {
+    if (mediaWrites.get(key) === write) mediaWrites.delete(key)
+  }
+}
+
+async function prepareMedia(src: string, dir: string, base: string, limit?: number, onProgress?: (p: number) => void) {
+  const st = statSync(src)
   const out = join(dir, `${base}.mp4`)
   const stamp = join(dir, `${base}.source.json`)
-  const maxSide = Math.max(240, Math.round(opts.maxSide ?? 1920))
+  const maxSide = Math.max(240, Math.round(limit ?? 1920))
   const ident = { source: src, size: st.size, mtime: Math.round(st.mtimeMs), maxSide, v: 1, hdr: HDR_VERSION }
   try {
     const old = JSON.parse(await fs.readFile(stamp, 'utf8'))
@@ -91,7 +113,8 @@ export async function fragmentMedia(src: string, projectDir: string, opts: { nam
     const { stdout } = await execFileP(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', src])
     duration = Number(stdout.trim()) || 0
   } catch { /* progress unknown */ }
-  const tmp = join(dir, `${base}.part-${process.pid}.mp4`)
+  const tmp = join(dir, `${base}.part-${randomUUID()}.mp4`)
+  const tmpStamp = `${tmp}.json`
   try {
     await runStream(FFMPEG, ['-y', '-v', 'error', '-progress', 'pipe:1', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
       '-vf', vf, '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0',
@@ -100,11 +123,13 @@ export async function fragmentMedia(src: string, projectDir: string, opts: { nam
       const m = String(chunk).match(/out_time_us=(\d+)/g)
       if (m && duration > 0 && onProgress) onProgress(Math.min(1, Number(m[m.length - 1].split('=')[1]) / 1e6 / duration))
     })
+    await fs.writeFile(tmpStamp, JSON.stringify(ident))
     await fs.rename(tmp, out)
+    await fs.rename(tmpStamp, stamp)
   } catch (e) {
     await fs.unlink(tmp).catch(() => {})
+    await fs.unlink(tmpStamp).catch(() => {})
     throw e
   }
-  await fs.writeFile(stamp, JSON.stringify(ident))
   return { path: out, import: `@lib/media/${base}.mp4`, cached: false, hdr }
 }

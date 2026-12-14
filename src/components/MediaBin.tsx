@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useEditor } from '@/state/store'
 import { useProxyProgress } from '@/engine/proxy'
 import { importFiles, dropPayload, dragHasMedia, dropUsable, importDrop, useImportUi } from '@/engine/mediaImport'
@@ -11,6 +11,7 @@ import { useModelsUi, insertModelFragment, prepareForFragment } from '@/engine/m
 
 export function MediaBin() {
   const t = useT()
+  const session = useEditor((s) => s.projectSession)
   const assets = useEditor((s) => s.project.assets)
   const texts = useEditor((s) => s.project.texts ?? [])
   const ttsReady = useTtsUi((s) => s.hasKey)
@@ -20,6 +21,11 @@ export function MediaBin() {
   const [sel, setSel] = useState<string[]>([])
   const [confirmIds, setConfirmIds] = useState<string[] | null>(null)
   const lastClick = useRef<string | null>(null)
+  useEffect(() => {
+    lastClick.current = null
+    setSel([])
+    setConfirmIds(null)
+  }, [session])
   const [textsOpen, setTextsOpen] = useState(() => localStorage.getItem('kadr.textsOpen') !== '0')
   const toggleTexts = () => {
     setTextsOpen((v) => {
@@ -30,7 +36,7 @@ export function MediaBin() {
 
   async function importMedia() {
     const paths = await window.kadr.openMediaDialog()
-    if (!paths.length) return
+    if (!paths.length || useEditor.getState().projectSession !== session) return
     setBusy(true)
     try {
       await importFiles(paths, null)
@@ -186,7 +192,7 @@ export function MediaBin() {
           </div>
         ))}
       </div>
-      <ModelsSection />
+      <ModelsSection key={session} />
       {confirmIds && (
         <Modal
           title={t('binConfirmTitle')}

@@ -38,27 +38,55 @@ function followLinks() {
       // checked: chokidar drops a deleted folder from getWatched(). The inode
       // alone is not enough — tmpfs hands the same number to the new folder.
       const linked = new Map()
-      const scan = () => {
-        let watched = null
-        for (const link of dirs()) {
-          try {
-            if (!lstatSync(link).isSymbolicLink()) continue
-            const real = realpathSync(link)
-            const ino = statSync(real).ino
-            const cur = linked.get(real)
-            if (cur && cur.link === link && cur.ino === ino) {
-              watched ??= server.watcher.getWatched()
-              if (watched[real]) continue
-            }
-            if (cur) server.watcher.unwatch(real)
-            linked.set(real, { link, ino })
-            server.watcher.add(real)
-          } catch { /* a dangling link: nothing to watch */ }
+      // Save As and opening a copy can replace a working symlink with one
+      // having the SAME URL. Drop all its modules, including nested imports
+      // resolved via the old project's @lib, before serving another player.
+      const checkLinks = (id = null) => {
+        for (const [real, { link, ino }] of linked) {
+          if (id && basename(link) !== id) continue
+          try { if (realpathSync(link) === real && statSync(real).ino === ino) continue } catch { /* removed */ }
+          linked.delete(real)
+          server.watcher.unwatch(real)
+          const seen = new Set()
+          for (const m of server.moduleGraph.idToModuleMap.values()) {
+            if (m.file?.startsWith(link + sep)) server.moduleGraph.invalidateModule(m, seen)
+          }
+          if (basename(dirname(link)) === 'fragments') {
+            server.ws.send({ type: 'custom', event: 'kadr:changed', data: { id: basename(link) } })
+          }
         }
+      }
+      const watch = (link, watched) => {
+        try {
+          if (!lstatSync(link).isSymbolicLink()) return
+          const real = realpathSync(link)
+          const ino = statSync(real).ino
+          const cur = linked.get(real)
+          if (cur && cur.link === link && cur.ino === ino && (!watched || watched[real])) return
+          if (cur) server.watcher.unwatch(real)
+          linked.set(real, { link, ino })
+          server.watcher.add(real)
+        } catch { /* a dangling link: nothing to watch */ }
+      }
+      const scan = () => {
+        checkLinks()
+        const watched = server.watcher.getWatched()
+        for (const link of dirs()) watch(link, watched)
       }
       scan()
       const timer = setInterval(scan, 1500)
       if (timer.unref) timer.unref()
+      server.httpServer?.once('close', () => clearInterval(timer))
+      server.middlewares.use((req, _res, next) => {
+        if (req.url?.startsWith('/?')) {
+          const id = new URLSearchParams(req.url.slice(2)).get('comp')
+          if (id && /^[a-z0-9_-]+$/i.test(id)) {
+            checkLinks(id)
+            watch(join(server.config.root, 'src', 'fragments', id))
+          }
+        }
+        next()
+      })
       const relay = (ev) => (file) => {
         for (const [real, { link }] of linked) {
           if (file.startsWith(real + sep)) {
@@ -125,7 +153,7 @@ function kadrModules() {
       try { files = readdirSync(dir).filter((f) => FONT.test(f)).sort() } catch { /* no fonts folder */ }
       return [
         `import { loadFont, fontFromFileName } from '/src/_kadr/runtime.ts'`,
-        ...files.map((f, i) => `import u${i} from '/src/_projects/${key}/lib/fonts/${f}?url'`),
+        ...files.map((f, i) => `import u${i} from ${JSON.stringify(`/src/_projects/${key}/lib/fonts/${f}?url`)}`),
         ...files.map((f, i) => `loadFont(u${i}, ...fontFromFileName(${JSON.stringify(f)}))`),
         ''
       ].join('\n')

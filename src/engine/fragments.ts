@@ -4,7 +4,6 @@ import { create } from 'zustand'
 import type { FragmentInfo, Project } from '@shared/types'
 import { dirOf } from '@shared/paths'
 import { useEditor } from '@/state/store'
-import { logWarn } from './log'
 
 interface FragServerState {
   url: string | null
@@ -52,11 +51,17 @@ export async function createFragment(
   opts: CreateFragmentOpts
 ): Promise<FragmentInfo & { clipId: string }> {
   if (!(opts.end > opts.start)) throw new Error('empty fragment range')
-  const p = useEditor.getState().project
+  const { project: p, projectPath, projectSession } = useEditor.getState()
+  const check = () => {
+    const live = useEditor.getState()
+    if (live.projectSession !== projectSession || live.projectPath !== projectPath) {
+      throw new Error('Проект сменился за время создания фрагмента')
+    }
+  }
   await window.kadr.fragmentEnsure()
+  check()
   const fps = Math.max(60, p.fps)
   // saved projects own their fragment sources: <projectDir>/kadr-fragments/
-  const projectPath = useEditor.getState().projectPath
   const info = await window.kadr.fragmentCreate({
     name: opts.name,
     width: p.width,
@@ -65,6 +70,7 @@ export async function createFragment(
     durationInFrames: Math.max(1, Math.round((opts.end - opts.start) * fps)),
     transparent: opts.transparent ?? true
   }, projectPath ? dirOf(projectPath) : null)
+  check()
   const clipId = useEditor
     .getState()
     .insertFragmentClip(info.id, info.meta, opts.start, opts.end - opts.start)
@@ -79,37 +85,18 @@ export async function createFragment(
  * folder get their workspace symlink restored — so a project opened on a
  * fresh machine finds its compositions. Called after save and open.
  */
-export async function syncProjectFragments(project: Project, projectPath: string | null): Promise<void> {
+export async function syncProjectFragments(project: Project, projectPath: string | null, sourceProjectDir?: string, history: Project[] = []): Promise<void> {
   if (!projectPath) return
   const ids = [...new Set(
-    project.tracks.flatMap((t) => t.clips)
+    [project, ...history].flatMap(p => p.tracks.flatMap((t) => t.clips))
       .filter((c) => c.kind === 'remotion' && c.fragmentId)
       .map((c) => c.fragmentId!)
   )]
-  if (!ids.length) return
-  try {
-    const changed = await window.kadr.fragmentRelocate(dirOf(projectPath), ids)
-    if (changed.length) console.info(`[kadr] fragments relocated to the project folder: ${changed.join(', ')}`)
-  } catch (err) {
-    logWarn('фрагменты', 'не удалось перенести папки фрагментов к проекту', err)
-  }
+  if (!ids.length && !sourceProjectDir) return
+  await window.kadr.fragmentRelocate(dirOf(projectPath), ids, sourceProjectDir)
 }
 
-/**
- * Delete a fragment AND every clip that references it. Deleting only the
- * workspace folder (window.kadr.fragmentDelete) leaves zombie clips whose
- * overlay shows «unknown composition» forever.
- */
+/** A timeline edit must remain undoable, even when a second project shares the source. */
 export async function deleteFragment(fragmentId: string): Promise<void> {
-  const st = useEditor.getState()
-  const doomed = st.project.tracks
-    .flatMap((t) => t.clips)
-    .filter((c) => c.kind === 'remotion' && c.fragmentId === fragmentId)
-    .map((c) => c.id)
-  if (doomed.length) {
-    st.pushHistory('hDelete')
-    st.select(doomed)
-    useEditor.getState().deleteSelection()
-  }
-  await window.kadr.fragmentDelete(fragmentId)
+  useEditor.getState().removeFragmentClips(fragmentId)
 }

@@ -1,6 +1,6 @@
 {
   "name": "kadr",
-  "version": "0.8.6",
+  "version": "0.9.0",
   "description": "Kadr — GPU-accelerated multi-track video editor with AI integration",
   "main": "out/main/main.js",
   "author": "Black Triangle",
@@ -38,6 +38,9 @@
     "electron-vite": "^5.0.0",
     "typescript": "^5.5.4",
     "vite": "^7.3.8"
+  },
+  "allowScripts": {
+    "node-pty@1.1.0": true
   },
   "contributors": [
     "Black Triangle",

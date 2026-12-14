@@ -22,7 +22,7 @@ export default defineConfig({
   main: {
     build: {
       outDir: 'out/main',
-      lib: { entry: 'electron/main.ts' },
+      lib: { entry: { main: 'electron/main.ts', analysisWorker: 'electron/analysisWorker.ts' } },
       // node-pty is a native module — must stay a runtime require; the 3D
       // importers load WebAssembly next to their own files (electron/models.ts)
       rollupOptions: { external: ['electron', 'node-pty', 'occt-import-js', 'meshoptimizer'] }

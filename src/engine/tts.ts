@@ -203,7 +203,8 @@ const sanitizeName = (s: string) =>
 async function freeVoiceFile(base: string): Promise<string> {
   for (let i = 0; i < 100; i++) {
     const p = i === 0 ? `${base}.flac` : `${base}.${i}.flac`
-    if ((await window.kadr.statFile(p)) === null) return p
+    if (await window.kadr.statFile(p) === null &&
+        await window.kadr.statFile(p.slice(0, -5) + '.script.txt') === null) return p
   }
   return `${base}.${Date.now()}.flac`
 }
@@ -242,7 +243,12 @@ async function resolveSource(opts: SpeakOpts): Promise<{ text: string; name: str
  */
 export async function speakText(opts: SpeakOpts = {}): Promise<SpeakResult> {
   const st = () => useEditor.getState()
+  const session = st().projectSession
+  const check = () => {
+    if (session !== st().projectSession) throw new Error('Во время озвучки открыт другой проект')
+  }
   const { text, name } = await resolveSource(opts)
+  check()
   if (!text.trim()) throw new Error('текст пуст')
 
   let dir = opts.dir ?? null
@@ -258,11 +264,13 @@ export async function speakText(opts: SpeakOpts = {}): Promise<SpeakResult> {
   if (!params.voiceId) throw new Error('не выбран голос')
   const tempo = opts.tempo ?? ttsTempo()
 
+  check()
   const res = await window.kadr.ttsSpeak({
     text, outPath, params, tempo,
     proxy: sanitizeTtsSettings(useTtsSettings.getState().settings).proxy
   })
   const probe = await window.kadr.probeMedia(res.path)
+  check()
 
   const assetId = uid()
   const asset: MediaAsset = { id: assetId, ...probe.asset }

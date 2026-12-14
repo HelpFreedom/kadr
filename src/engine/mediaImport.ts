@@ -32,12 +32,14 @@ async function importFilesInner(
   place: { trackId: string | null; at: number } | null
 ): Promise<string[]> {
   const st = useEditor.getState
+  const session = st().projectSession
   const assetIds: string[] = []
   const textDocs: TextDoc[] = []
   // 3D models are not timeline media: they go into the project's kadr-lib/models
   const models = paths.filter(isModelPath)
   if (models.length) await importModels(models).catch((e) => logWarn('импорт', String((e as Error)?.message ?? e)))
   for (const path of paths.filter((p) => !isModelPath(p))) {
+    if (st().projectSession !== session) return []
     const ext = path.split('.').pop()?.toLowerCase()
     if (ext === 'srt' || ext === 'txt') {
       textDocs.push({
@@ -55,6 +57,13 @@ async function importFilesInner(
     }
     try {
       const { asset } = await window.kadr.probeMedia(path)
+      if (st().projectSession !== session) return []
+      // A second drop may have finished probing the same file in the meantime.
+      const imported = st().project.assets.find((a) => a.path === path)
+      if (imported) {
+        assetIds.push(imported.id)
+        continue
+      }
       const id = uid()
       st().addAsset({ id, ...asset })
       assetIds.push(id)
@@ -62,6 +71,7 @@ async function importFilesInner(
       logError('импорт', `не удалось прочитать файл: ${path}`, err)
     }
   }
+  if (st().projectSession !== session) return []
   if (textDocs.length) st().addTexts(textDocs)
   if (place && assetIds.length) {
     st().insertClipsFromAssets(assetIds, place.trackId, place.at)
@@ -95,6 +105,7 @@ export function dropPayload(e: { dataTransfer: DataTransfer }): DropPayload {
     else blobs.push(f) // no backing path — carry the content itself
   }
   const urls: string[] = []
+  const hasLocalFiles = paths.length > 0
   // x-moz-url (Firefox/Camoufox) alternates URL and title lines — the
   // non-URL title lines simply don't match the prefixes below; Chrome's
   // DownloadURL carries "mime:name:url" for download-shelf drags
@@ -109,7 +120,7 @@ export function dropPayload(e: { dataTransfer: DataTransfer }): DropPayload {
     const u = line.trim()
     if (!u || u.startsWith('#')) continue
     if (u.startsWith('file://')) {
-      if (paths.length) continue // already covered by dataTransfer.files
+      if (hasLocalFiles) continue // already covered by dataTransfer.files
       try { paths.push(decodeURIComponent(new URL(u).pathname)) } catch { /* malformed */ }
     } else if (/^https?:\/\//i.test(u) || /^data:(image|video|audio)\//i.test(u)) {
       urls.push(u)
@@ -145,6 +156,8 @@ export async function importDrop(
   payload: DropPayload,
   place: { trackId: string | null; at: number } | null
 ): Promise<void> {
+  const session = useEditor.getState().projectSession
+  const changed = () => useEditor.getState().projectSession !== session
   useImportUi.setState((s) => ({ active: s.active + 1 }))
   try {
     const paths = [...payload.paths]
@@ -157,10 +170,12 @@ export async function importDrop(
     }
     if (!paths.length) {
       for (const url of payload.urls) {
+        if (changed()) return
         try {
           if (url.startsWith('data:')) {
             const blob = await (await fetch(url)).blob()
             const data = new Uint8Array(await blob.arrayBuffer())
+            if (changed()) return
             if (data.length) paths.push(await window.kadr.saveBlobMedia('dropped', blob.type, data))
           } else {
             paths.push(await window.kadr.downloadMedia(url))
@@ -171,8 +186,10 @@ export async function importDrop(
       }
       if (!paths.length) {
         for (const f of payload.blobs) {
+          if (changed()) return
           try {
             const data = new Uint8Array(await f.arrayBuffer())
+            if (changed()) return
             if (data.length) paths.push(await window.kadr.saveBlobMedia(f.name, f.type, data))
           } catch (err) {
             logError('импорт', `не удалось сохранить ${f.name}`, err)
@@ -180,6 +197,7 @@ export async function importDrop(
         }
       }
     }
+    if (changed()) return
     if (paths.length) await importFilesInner(paths, place)
     else logWarn('импорт', 'в перетаскивании не нашлось ничего, что можно импортировать')
   } finally {

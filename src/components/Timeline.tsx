@@ -4,7 +4,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { flushSync, createPortal } from 'react-dom'
 import type { AudioDefect, Clip, MediaAsset, TimelineMarker, Track } from '@shared/types'
 import {
-  useEditor, useSettings, projectDuration, snapPoints, findClip, withLinked, MAX_ZOOM
+  useEditor, useSettings, projectDuration, minClipDuration, snapPoints, findClip, withLinked, MAX_ZOOM
 } from '@/state/store'
 import { useT, type TKey } from '@/i18n'
 import { TRANSITIONS } from '@/gl/transitions'
@@ -100,7 +100,21 @@ function windowDrag(
   done?: () => void
 ) {
   const startX = e.clientX
-  const onMove = (ev: PointerEvent) => move(ev.clientX - startX, ev)
+  const session = useEditor.getState().projectSession
+  // Pointer events can arrive much faster than display frames. Geometry
+  // is calculated from the original press, so only the last sample matters.
+  let frame: number | undefined
+  let pending: PointerEvent | undefined
+  const flush = () => {
+    frame = undefined
+    const ev = pending
+    pending = undefined
+    if (ev && useEditor.getState().projectSession === session) move(ev.clientX - startX, ev)
+  }
+  const onMove = (ev: PointerEvent) => {
+    pending = ev
+    frame ??= requestAnimationFrame(flush)
+  }
   // a gesture the system takes over (touch, pen) ends with pointercancel and
   // never sends pointerup: without this the drag went on following the
   // pointer with no button held (kadr#24, e2e56)
@@ -108,7 +122,9 @@ function windowDrag(
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
     window.removeEventListener('pointercancel', onUp)
-    done?.()
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    flush() // don't lose the last movement when released before the next rAF
+    if (useEditor.getState().projectSession === session) done?.()
   }
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
@@ -123,11 +139,13 @@ interface Wf extends WaveBins {
   norm: number
 }
 
-const wfCache = new Map<string, Wf>()
+// A project's clip edits and history share waveform objects. Keyed by
+// the object, entries can be reclaimed when all those references are gone.
+const wfCache = new WeakMap<NonNullable<MediaAsset['waveform']>, Wf>()
 
 function getWaveform(asset: MediaAsset): Wf | null {
   if (!asset.waveform) return null
-  let wf = wfCache.get(asset.id)
+  let wf = wfCache.get(asset.waveform)
   if (!wf) {
     const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
     const max = decode(asset.waveform.max)
@@ -141,7 +159,7 @@ function getWaveform(asset: MediaAsset): Wf | null {
       norm: Math.min(8, 230 / Math.max(16, peak)),
       windows: new Map()
     }
-    wfCache.set(asset.id, wf)
+    wfCache.set(asset.waveform, wf)
   }
   return wf
 }
@@ -198,7 +216,7 @@ export function Timeline({ height }: { height: number }) {
   // a zoom gesture in progress (see the timeline effect): the zoom it started
   // at, where it is now, and the time under the anchor (off px into the lanes)
   const gestureRef = useRef<{ z0: number; nz: number; anchorT: number; off: number } | null>(null)
-  const zoomGestureRef = useRef<((target: number, anchorClientX: number) => void) | null>(null)
+  const zoomGestureRef = useRef<((target: number, anchorClientX: number, playhead?: number) => void) | null>(null)
   const commitGestureRef = useRef<(() => void) | null>(null)
   const zoomSliderRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -240,7 +258,6 @@ export function Timeline({ height }: { height: number }) {
       const g = gestureRef.current
       if (!g) return
       gestureRef.current = null
-      lastAnchor = { anchorT: g.anchorT, off: g.off, at: performance.now() }
       const s = useEditor.getState()
       const nz = g.nz
       // commit the new content width AND the view it will show in one go:
@@ -261,25 +278,30 @@ export function Timeline({ height }: { height: number }) {
         settleAtOnce = false
       }
       el.scrollLeft = left
+      lastAnchor = { anchorT: g.anchorT, off: g.off, zoom: nz, at: performance.now() }
       content.classList.remove('zooming')
       content.style.removeProperty('--zs')
     }
     commitGestureRef.current = commit
     let gestureTimer: ReturnType<typeof setTimeout> | undefined
-    let lastAnchor: { anchorT: number; off: number; at: number } | null = null
-    zoomGestureRef.current = (target: number, anchorClientX: number) => {
+    let lastAnchor: { anchorT: number; off: number; zoom: number; at: number } | null = null
+    zoomGestureRef.current = (target, anchorClientX, playhead) => {
       const s = useEditor.getState()
       let g = gestureRef.current
       if (!g) {
         const rect = el.getBoundingClientRect()
-        const off = Math.max(0, Math.min(el.clientWidth - HEADER_W, anchorClientX - rect.left - HEADER_W))
-        // a gesture that goes on after a commit keeps its anchor TIME: taken
-        // afresh from the (whole-pixel) scroll position, each commit added up
-        // to half a pixel of drift — ~100 ms over a tenfold zoom, measured
+        const x = Math.max(0, Math.min(el.clientWidth - HEADER_W, anchorClientX - rect.left - HEADER_W))
+        // scrollLeft is rounded to device pixels. Keep both the time and
+        // the original screen position across slider commits, or each
+        // pause can shift the playhead by another fraction of a pixel.
         const prev = lastAnchor
-        const anchorT = prev && performance.now() - prev.at < 400 && Math.abs(prev.off - off) < 2
-          ? prev.anchorT
-          : (off + el.scrollLeft) / s.zoom
+        const left = el.scrollLeft
+        const sameView = prev && prev.zoom === s.zoom &&
+          Math.abs(prev.anchorT * s.zoom - prev.off - left) < 1
+        const pinned = sameView && playhead !== undefined && prev.anchorT === playhead && Math.abs(prev.off - x) < 1
+        const off = pinned ? prev.off : x
+        const resumeWheel = sameView && performance.now() - prev.at < 400 && Math.abs(prev.off - off) < 2
+        const anchorT = playhead ?? (resumeWheel ? prev.anchorT : (off + left) / s.zoom)
         g = { z0: s.zoom, nz: s.zoom, anchorT, off }
         gestureRef.current = g
         content.style.setProperty('--zo', `${HEADER_W + g.anchorT * g.z0}px`)
@@ -420,7 +442,8 @@ export function Timeline({ height }: { height: number }) {
               const z = g ? g.z0 : st.zoom
               const px = rect.left + HEADER_W + st.playhead * z - el.scrollLeft
               const onScreen = px >= rect.left + HEADER_W && px <= rect.right
-              fn(Math.exp(Number(e.target.value)), onScreen ? px : rect.left + HEADER_W + (el.clientWidth - HEADER_W) / 2)
+              fn(Math.exp(Number(e.target.value)), onScreen ? px : rect.left + HEADER_W + (el.clientWidth - HEADER_W) / 2,
+                onScreen ? st.playhead : undefined)
             }}
             onPointerUp={() => commitGestureRef.current?.()}
           />
@@ -625,7 +648,8 @@ function TrackMenu({ menu, onClose }: { menu: MenuState; onClose: () => void }) 
             return (
               <button
                 onClick={() => {
-                  void reverseClip(menu.clipId!)
+                  void reverseClip(menu.clipId!).catch((err) =>
+                    logWarn('реверс', 'Не удалось развернуть клип', err))
                   onClose()
                 }}
               >
@@ -731,7 +755,7 @@ function Markers() {
             if (e.button !== 0) return
             e.stopPropagation()
             const st = useEditor.getState()
-            st.pushHistory('hMarkerMove')
+            let moved = false
             // not its own spot: markers are snap targets now, and a marker
             // would otherwise stick to where it started
             const points = snapPoints(st.project, m.id, st.playhead)
@@ -739,7 +763,11 @@ function Markers() {
             const t0 = m.time
             windowDrag(e, (_dx, ev) => {
               const s = useEditor.getState()
-              s.moveMarker(m.id, snapTime(t0 + (ev.clientX - startX) / s.zoom, points, s.zoom))
+              const next = snapTime(t0 + (ev.clientX - startX) / s.zoom, points, s.zoom)
+              if (!moved && Math.max(0, next) === t0) return
+              if (!moved) s.pushHistory('hMarkerMove')
+              moved = true
+              s.moveMarker(m.id, next)
             })
           }}
           onContextMenu={(e) => {
@@ -1152,7 +1180,8 @@ function TrackRow({
           const m = 64 / useEditor.getState().zoom
           const on = c.start + c.duration > view.start - m && c.start < view.end + m
           return (
-            <ClipView key={c.id} clip={c} track={track} laneHeight={trackH} onMenu={onMenu}
+            <ClipView key={c.id} clip={c} laneHeight={trackH} onMenu={onMenu}
+                      trackId={track.id} trackKind={track.kind} locked={track.locked}
                       visStart={on ? Math.max(c.start, view.start) : Infinity}
                       visEnd={on ? Math.min(c.start + c.duration, view.end) : Infinity} />
           )
@@ -1533,10 +1562,12 @@ const zpx = (sec: number) => `calc(var(--z) * ${sec}px)`
  * every scroll, and memo() then skips it — only the clips at the edges redraw.
  */
 const ClipView = memo(function ClipView({
-  clip, track, laneHeight, visStart, visEnd, onMenu
+  clip, trackId, trackKind, locked, laneHeight, visStart, visEnd, onMenu
 }: {
   clip: Clip
-  track: Track
+  trackId: string
+  trackKind: Track['kind']
+  locked: boolean
   laneHeight: number
   visStart: number
   visEnd: number
@@ -1549,7 +1580,7 @@ const ClipView = memo(function ClipView({
     clip.assetId ? s.project.assets.find((a) => a.id === clip.assetId) : undefined
   )
   const reversing = useReverseUi((s) => s.busy[clip.id]) // 0..1 or undefined
-  const drag = useRef<DragState | null>(null)
+  const track = { id: trackId, kind: trackKind, locked }
   const waveRef = useRef<HTMLCanvasElement>(null)
   const [levelDrag, setLevelDrag] = useState<number | null>(null)
   // live ×N readout during a Ctrl speed drag; highlighted when snapped
@@ -1558,12 +1589,14 @@ const ClipView = memo(function ClipView({
 
   const w = clip.duration * zoom
   const speed = clip.speed || 1
-  // timeline length of one full pass over the source — the loop period
-  const natural =
-    asset && asset.kind !== 'image'
-      ? Math.max(0.05, asset.duration - clip.inPoint) / speed
-      : Infinity
-  const loops = isFinite(natural) && clip.duration > natural + 0.01
+  // After a cut, the first partial lap may be shorter than later laps.
+  const sourceEnd = clip.kind === 'remotion' && clip.fragmentMeta
+    ? clip.fragmentMeta.durationInFrames / clip.fragmentMeta.fps
+    : asset && asset.kind !== 'image' ? asset.duration : Infinity
+  const loopStart = clip.loopStart ?? clip.inPoint
+  const natural = (sourceEnd - clip.inPoint) / speed
+  const period = (sourceEnd - loopStart) / speed
+  const loops = natural > 0 && period > 0 && clip.duration > natural + 1e-6
 
   // visible slice in clip-local px — waveform drawn 1:1 with device pixels
   const margin = 64
@@ -1583,9 +1616,9 @@ const ClipView = memo(function ClipView({
     if (canvas.height !== ch) canvas.height = ch
     const ctx = canvas.getContext('2d')!
     ctx.clearRect(0, 0, cw, ch)
-    const span = Math.max(0.05, asset.duration - clip.inPoint)
+    const span = Math.max(1e-9, asset.duration - loopStart)
     const mid = ch / 2
-    const cols = waveColumns(wf, { cw, vis0, dpr, zoom, speed, inPoint: clip.inPoint, span })
+    const cols = waveColumns(wf, { cw, vis0, dpr, zoom, speed, inPoint: clip.inPoint, loopStart, span })
     // one path per colour, filled once: switching fillStyle for every column
     // was a large share of the redraw
     const peaks = new Path2D()
@@ -1600,7 +1633,7 @@ const ClipView = memo(function ClipView({
     ctx.fill(peaks)
     ctx.fillStyle = token('--c-wave-rms')
     ctx.fill(rmsPath)
-  }, [asset, zoom, vis0, visW, clip.inPoint, clip.start, speed, laneHeight])
+  }, [asset, zoom, vis0, visW, clip.inPoint, loopStart, clip.start, speed, laneHeight])
 
   // -------------------------------------------------------------- main drag
   // window-level listeners: the clip element remounts when it crosses to
@@ -1679,18 +1712,20 @@ const ClipView = memo(function ClipView({
     const lx = e.clientX - rect.left
     const mode: DragMode = lx < 8 && w > 24 ? 'in' : lx > rect.width - 8 && w > 24 ? 'out' : 'move'
     const grabTime = clip.start + lx / st.zoom
-    st.pushHistory(mode === 'move' ? 'hMove' : 'hTrim')
 
-    const sel = useEditor.getState().selection
-    const group =
-      mode === 'move' && sel.length > 1 && sel.includes(clip.id)
-        ? sel
-            .map((id) => {
-              const f = findClip(st.project, id)
-              return f ? { id, start: f.clip.start, trackId: f.track.id, kind: f.track.kind } : null
-            })
-            .filter((x): x is NonNullable<typeof x> => !!x)
-        : null
+    const sel = new Set(withLinked(st.project, useEditor.getState().selection))
+    const group = mode === 'move' && sel.size > 1 && sel.has(clip.id)
+      ? st.project.tracks.flatMap((tr) => tr.clips
+          .filter((c) => sel.has(c.id))
+          .map((c) => ({ id: c.id, start: c.start, trackId: tr.id, kind: tr.kind })))
+      : null
+    const earliest = group?.reduce((min, g) => Math.min(min, g.start), Infinity) ?? 0
+    const lanes = {
+      video: st.project.tracks.filter((t) => t.kind === 'video'),
+      audio: st.project.tracks.filter((t) => t.kind === 'audio')
+    }
+    const laneIndex = new Map<string, number>()
+    for (const list of Object.values(lanes)) list.forEach((t, i) => laneIndex.set(t.id, i))
 
     // keep the grabbed position as a snap target so the clip can come home
     const points = snapPoints(st.project, group ? group.map((g) => g.id) : clip.id, st.playhead)
@@ -1705,7 +1740,6 @@ const ClipView = memo(function ClipView({
       points,
       group
     }
-    drag.current = d
     const clipId = clip.id
 
     const onMove = (ev: PointerEvent) => {
@@ -1737,26 +1771,14 @@ const ClipView = memo(function ClipView({
         if (d.group) {
           // the group stops when its EARLIEST clip reaches 0: clamped one by
           // one (setClipStarts), it piled up there instead (kadr#24)
-          const delta = Math.max(ns - d.origStart, -Math.min(...d.group.map((g) => g.start)))
+          const delta = Math.max(ns - d.origStart, -earliest)
           // shift the whole group across tracks by the grabbed clip's offset
           // within its own track kind (audio partners move in parallel)
-          const tracks = s.project.tracks
-          const origTrack = tracks.find((tr) => tr.id === d.origTrackId)
-          const hovered = hoverId ? tracks.find((tr) => tr.id === hoverId) : undefined
-          let offset = 0
-          if (origTrack && hovered && hovered.kind === origTrack.kind) {
-            const list = tracks.filter((tr) => tr.kind === origTrack.kind)
-            offset = list.findIndex((tr) => tr.id === hovered.id) -
-                     list.findIndex((tr) => tr.id === origTrack.id)
-          }
+          const hovered = hoverId ? lanes[track.kind].find((t) => t.id === hoverId) : undefined
+          const offset = hovered ? laneIndex.get(hovered.id)! - laneIndex.get(d.origTrackId)! : 0
           s.setClipStarts(d.group.map((g) => {
-            let trackId = g.trackId
-            if (offset !== 0) {
-              const list = tracks.filter((tr) => tr.kind === g.kind)
-              const idx = list.findIndex((tr) => tr.id === g.trackId) + offset
-              if (list[idx] && !list[idx].locked) trackId = list[idx].id
-            }
-            return { id: g.id, start: g.start + delta, trackId }
+            const dst = lanes[g.kind][laneIndex.get(g.trackId)! + offset]
+            return { id: g.id, start: g.start + delta, trackId: dst && !dst.locked ? dst.id : g.trackId }
           }))
           return
         }
@@ -1775,22 +1797,17 @@ const ClipView = memo(function ClipView({
     const startX = e.clientX
     const startY = e.clientY
     let moved = false
-    const onMoveTracked = (ev: PointerEvent) => {
-      if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) > 3) moved = true
+    windowDrag(e, (_dx, ev) => {
+      if (!moved) {
+        if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) <= 3) return
+        st.pushHistory(mode === 'move' ? 'hMove' : 'hTrim')
+        moved = true
+      }
       onMove(ev)
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMoveTracked)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      drag.current = null
-      // a plain click (no drag) parks the playhead at the click position;
-      // dragging keeps the red cursor where it was so clips can snap to it
+    }, () => {
+      // A simple click must not create an undo record or discard redo.
       if (!moved && mode === 'move') useEditor.getState().setPlayhead(grabTime)
-    }
-    window.addEventListener('pointermove', onMoveTracked)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp) // see windowDrag
+    })
   }
 
   // ------------------------------------------------------------ fade drags
@@ -1799,7 +1816,7 @@ const ClipView = memo(function ClipView({
     e.stopPropagation()
     e.preventDefault()
     const st = useEditor.getState()
-    if (!selected) st.select([clip.id])
+    if (!selected) st.select(withLinked(st.project, [clip.id]))
     st.pushHistory('hFade')
     const f0 = (which === 'fadeIn' ? clip.fadeIn : clip.fadeOut) ?? 0
     windowDrag(e, (dx) => {
@@ -1822,7 +1839,7 @@ const ClipView = memo(function ClipView({
     e.stopPropagation()
     e.preventDefault()
     const st = useEditor.getState()
-    if (!selected) st.select([clip.id])
+    if (!selected) st.select(withLinked(st.project, [clip.id]))
     const speedMode = e.ctrlKey && !!asset && asset.kind !== 'image'
     const leftTrim = edge === 'left' && !speedMode
     st.pushHistory(speedMode ? 'hSpeed' : leftTrim ? 'hTrim' : 'hResize')
@@ -1830,6 +1847,7 @@ const ClipView = memo(function ClipView({
     const origEnd = clip.start + clip.duration
     const origDur = clip.duration
     const origSpeed = speed
+    const minimum = minClipDuration(st.project.fps)
     // exclude the linked twin from snap targets — it follows the drag
     const points = snapPoints(st.project, withLinked(st.project, [clip.id]), st.playhead)
     windowDrag(e, (dx, ev) => {
@@ -1840,8 +1858,8 @@ const ClipView = memo(function ClipView({
         // along, and the linked audio/video partner changes tempo too
         const srcSpan = origDur * origSpeed
         let nd = edge === 'right'
-          ? Math.max(0.05, origDur + dt)
-          : Math.min(origEnd, Math.max(0.05, origDur - dt)) // start may not go below 0
+          ? Math.max(minimum, origDur + dt)
+          : Math.min(origEnd, Math.max(minimum, origDur - dt)) // start may not go below 0
         // snap within ~16 px: to round multipliers AND to the edges of the
         // other clips / the playhead — the closest candidate wins
         let snapped = false
@@ -1849,7 +1867,7 @@ const ClipView = memo(function ClipView({
         let snapNd = nd
         const consider = (candNd: number) => {
           const gap = Math.abs(candNd - nd)
-          if (candNd > 0.05 && gap < bestGap) {
+          if (candNd >= minimum && gap < bestGap) {
             bestGap = gap
             snapNd = candNd
             snapped = true
@@ -1868,11 +1886,11 @@ const ClipView = memo(function ClipView({
         // stays in place, inPoint compensates, source start clamps
         s.trimClip(clip.id, 'in', snapTime(origStart + dt, points, s.zoom))
       } else {
-        let nd = Math.max(0.05, origDur + dt)
+        let nd = Math.max(minimum, origDur + dt)
         // sticky zone at the natural (source) length
         if (isFinite(natural) && Math.abs(nd - natural) < 10 / s.zoom) nd = natural
         const snapped = snapTime(origStart + nd, points, s.zoom) - origStart
-        if (snapped > 0.05 && Math.abs(snapped - nd) < 10 / s.zoom) nd = snapped
+        if (snapped >= minimum && Math.abs(snapped - nd) < 10 / s.zoom) nd = snapped
         s.setClipDuration(clip.id, nd) // linked partner follows
       }
     }, () => setSpeedBadge(null))
@@ -1936,7 +1954,11 @@ const ClipView = memo(function ClipView({
 
   const loopMarks: number[] = []
   if (loops) {
-    for (let k = 1; k * natural < clip.duration; k++) loopMarks.push(k * natural)
+    // Bound the DOM by the visible width even for very short loops.
+    const step = Math.max(1, Math.ceil(1 / (period * zoom)))
+    const first = Math.max(0, Math.ceil((vis0 / zoom - natural) / period / step))
+    const end = Math.min(clip.duration, vis1 / zoom)
+    for (let k = first; natural + k * step * period < end; k++) loopMarks.push(natural + k * step * period)
   }
 
   // fade handles ride along the fade boundary: max(0, min(w − 12, fade·zoom − 5))

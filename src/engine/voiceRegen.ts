@@ -9,7 +9,7 @@
 import { useEditor, uid } from '../state/store'
 import { activity } from './autosave'
 import { useTtsSettings, ttsParams } from './tts'
-import { useVoiceUi, checkVoice, setVerdict } from './voiceCheck'
+import { useVoiceUi, checkVoice, setVerdict, readFreshScript } from './voiceCheck'
 import { flushVerdicts } from './voiceLearn'
 import type { AudioDefect, MediaAsset, VoiceRun } from '@shared/types'
 
@@ -67,8 +67,8 @@ function mergeUnits(defects: AudioDefect[]): Unit[] {
  * Level of a span, measured the SAME way on both sides of a comparison.
  * Mixing LUFS with dBFS would produce a confident, wrong correction.
  */
-async function level(path: string, start: number, duration: number): Promise<number> {
-  if (duration >= LUFS_MIN_S) {
+async function level(path: string, start: number, duration: number, useLufs: boolean): Promise<number> {
+  if (useLufs) {
     const r = await window.kadr.measureLoudness(path, start, duration)
     return r.i
   }
@@ -131,17 +131,18 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
     : all.filter((d) => d.state === 'confirmed')
   if (!picked.length) throw new Error('нет подтверждённых дефектов: отметьте их ЛКМ по маркеру')
 
-  const lost = picked.find((d) => d.phrase.charFrom < 0 || d.phrase.charTo <= d.phrase.charFrom)
+  const lost = picked.find(({ phrase: p }) => !p || !Number.isInteger(p.charFrom) || !Number.isInteger(p.charTo) ||
+    p.charFrom < 0 || p.charTo <= p.charFrom || !Number.isFinite(p.t0) || !Number.isFinite(p.t1) || p.t0 < 0 || p.t1 <= p.t0)
   if (lost) throw new Error('у одного из дефектов потеряны границы фразы — пересчитайте разбор')
 
   const asset = st().project.assets.find((a) => a.id === run.assetId)
   if (!asset) throw new Error('аудио озвучки пропало из проекта')
-  const script = await window.kadr.readTextFile(run.scriptPath)
-  if (script === null) throw new Error(`не найден сценарий озвучки: ${run.scriptPath}`)
-
-  // склейка сдвинет все времена правее реза, а обучение сопоставляет вердикт
-  // с находкой по времени — выгружаем корпус, пока координаты ещё совпадают
-  await flushVerdicts(run.id).catch(() => { /* корпус — не повод срывать починку */ })
+  const session = st().projectSession
+  const assertCurrent = () => {
+    if (session !== st().projectSession || !st().project.voiceRuns?.some(r => r.id === run.id && r.assetId === asset.id)) {
+      throw new Error('Проект или озвучка изменились за время перегенерации')
+    }
+  }
 
   const units = mergeUnits(picked)
   const warnings: string[] = []
@@ -157,7 +158,31 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
   useVoiceUi.setState({ busy: { ...busy } })
 
   try {
+    // Python reports Unicode code points. Convert once to JS string indices
+    // when astral characters (e.g. emoji) precede a phrase.
+    const raw = await readFreshScript(run)
+    assertCurrent()
+    const chars = /[\u{10000}-\u{10ffff}]/u.test(raw) ? Array.from(raw) : null
+    const script = raw
+    for (const u of units) {
+      if (u.charTo > (chars ?? script).length || u.cut1 > asset.duration + 0.05) {
+        throw new Error('Границы фразы вне записи или сценария. Повтори разбор озвучки.')
+      }
+      if (chars) {
+        u.charFrom = chars.slice(0, u.charFrom).join('').length
+        u.charTo = chars.slice(0, u.charTo).join('').length
+      }
+      // Guard old projects too, where a missing alignment defaulted to a
+      // file edge but the text selection omitted whole sentences.
+      if (!(u.cut0 >= 0 && u.cut1 > u.cut0 && u.charTo <= script.length) ||
+          (u.cut0 <= 0 && /[\p{L}\p{N}]/u.test(script.slice(0, u.charFrom))) ||
+          (u.cut1 >= asset.duration - 0.001 && /[\p{L}\p{N}]/u.test(script.slice(u.charTo)))) {
+        throw new Error('Границы фразы не совпадают с текстом. Повтори разбор озвучки.')
+      }
+    }
+    await flushVerdicts(run.id).catch(() => { /* best effort */ })
     for (let i = 0; i < units.length; i++) {
+      assertCurrent()
       const u = units[i]
       const text = script.slice(u.charFrom, u.charTo).trim()
       if (!text) throw new Error('пустой текст фразы — сценарий не совпадает с разбором')
@@ -174,9 +199,9 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
 
       // the run's OWN tempo, never the current setting: a patch at a different
       // speed makes the tempo jump in the middle of a sentence
+      assertCurrent()
       const patch = await window.kadr.ttsSpeakPhrase({
         text,
-        outPath: `${run.runDir ? run.runDir + '/patch' : asset.path + '.patch'}${i}.flac`,
         keepLead,
         keepTail,
         params,
@@ -192,8 +217,9 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
       u.patchDur = patch.duration
 
       const span = u.cut1 - u.cut0
-      const before = await level(asset.path, u.cut0, span)
-      const after = await level(patch.path, 0, patch.duration)
+      const useLufs = Math.min(span, patch.duration) >= LUFS_MIN_S
+      const before = await level(asset.path, u.cut0, span, useLufs)
+      const after = await level(patch.path, 0, patch.duration, useLufs)
       let gain = before - after
       if (!Number.isFinite(gain)) gain = 0
       if (Math.abs(gain) > GAIN_CLAMP_DB) {
@@ -213,6 +239,9 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
 
     useVoiceUi.setState({ progress: 0.9, stage: 'splice' })
     const out = await freeFixPath(asset.path)
+    assertCurrent()
+    if (await readFreshScript(run) !== script) throw new Error('За время синтеза сценарий изменился')
+    assertCurrent()
     const spliced = await window.kadr.voiceSplice({
       src: asset.path, out,
       units: units.map((u) => ({ cut0: u.cut0, cut1: u.cut1, patchPath: u.patchPath,
@@ -233,6 +262,7 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
     // следующая склейка режет не там. Ошибку здесь не глотаем: звук уже
     // записан, отменять его поздно, но молчать нельзя — а сам разбор после
     // этого честно откажется считать фразы (сверка длительности в драйвере).
+    assertCurrent()
     if (run.runDir) {
       try {
         await window.kadr.voiceReindex({
@@ -250,9 +280,7 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
     const newAsset: MediaAsset = { id: uid(), ...probe.asset }
     // the synthesis took a while — the clip may be gone by now (reverseClip's
     // discipline: do the slow work, re-check, only then touch the project)
-    if (!(st().project.voiceRuns ?? []).some((r) => r.id === run.id)) {
-      throw new Error('озвучка удалена из проекта, пока шла перегенерация')
-    }
+    assertCurrent()
     const applied = st().applyVoiceSplice({
       runId: run.id,
       oldAssetId: run.assetId,
@@ -276,10 +304,16 @@ export async function regenerateDefects(opts: RegenOpts = {}): Promise<RegenResu
     if (opts.reverify) {
       useVoiceUi.setState({ phase: 'idle' })
       activity.voiceCheck = false
-      await checkVoice({ runId: run.id })
+      try {
+        await checkVoice({ runId: run.id })
+      } catch (e) {
+        warnings.push(`Замена применена, повторная проверка не удалась: ${String(e)}`)
+      }
     }
     return result
   } finally {
+    const paths = units.map(u => u.patchPath).filter(Boolean)
+    if (paths.length) void window.kadr.ttsReleasePhrases(paths).catch(e => console.warn('Очистка временных фраз', e))
     activity.voiceCheck = false
     useVoiceUi.setState({ phase: 'idle', progress: 0, stage: '', busy: {} })
   }

@@ -7,6 +7,22 @@ export interface TextLayer {
 }
 
 const cache = new Map<string, TextLayer>()
+// Up to four 4K canvases (about 128 MiB of RGBA). Keep at least the
+// current canvas, even at a larger project resolution.
+const pixelBudget = 32 * 1024 * 1024
+let pixels = 0
+
+function evictOldest() {
+  const id = cache.keys().next().value!
+  const { canvas } = cache.get(id)!
+  cache.delete(id)
+  pixels -= canvas.width * canvas.height
+  canvas.width = 0
+}
+
+export function clearTextCache() {
+  while (cache.size) evictOldest()
+}
 
 export function textHash(text: string, style: TextStyle): string {
   return JSON.stringify([text, style])
@@ -22,7 +38,15 @@ export function getTextLayer(
 ): TextLayer {
   const hash = textHash(text, style) + `@${width}x${height}`
   const cached = cache.get(clipId)
-  if (cached && cached.hash === hash) return cached
+  if (cached) {
+    cache.delete(clipId)
+    if (cached.hash === hash) {
+      cache.set(clipId, cached)
+      return cached
+    }
+    pixels -= cached.canvas.width * cached.canvas.height
+  }
+  while (cache.size && pixels + width * height > pixelBudget) evictOldest()
 
   const canvas = cached?.canvas ?? document.createElement('canvas')
   canvas.width = width
@@ -63,5 +87,6 @@ export function getTextLayer(
 
   const layer: TextLayer = { canvas, hash }
   cache.set(clipId, layer)
+  pixels += width * height
   return layer
 }

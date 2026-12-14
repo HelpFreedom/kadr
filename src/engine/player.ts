@@ -1,13 +1,16 @@
 import type { Project, Clip, Track, MediaAsset } from '@shared/types'
 import { Compositor, type LayerDraw } from '@/gl/compositor'
-import { glowParams } from '@/gl/glow'
+import { glowParams, type GlowParams } from '@/gl/glow'
 import { getCaptureFrame } from './fragmentCapture'
 import { chromiumCanDecode } from './codecs'
 import { evalAnim } from './anim'
-import { getTextLayer } from './text'
+import { clearTextCache, getTextLayer } from './text'
 import { attachAudio, detachAudio, setElementGain, isRouted, resumeAudio } from './audio'
 import { logError } from './log'
 import { tipSpans } from './timelineMath'
+import { sourceTimeAt } from '@shared/clipTime'
+import { overlapFades } from './audioSegments'
+export { overlapFades } from './audioSegments'
 
 export interface ActiveLayer {
   clip: Clip
@@ -17,13 +20,7 @@ export interface ActiveLayer {
 
 /** Source-media time for a clip-local timeline offset, honoring speed and looping. */
 export function clipSourceTime(clip: Clip, asset: MediaAsset | undefined, rel: number): number {
-  const speed = clip.speed || 1
-  let srcRel = rel * speed
-  if (asset && asset.kind !== 'image' && asset.duration > 0) {
-    const span = Math.max(0.05, asset.duration - clip.inPoint)
-    if (srcRel >= span) srcRel %= span // extended beyond the source — loop
-  }
-  return clip.inPoint + srcRel
+  return sourceTimeAt(clip, asset && asset.kind !== 'image' ? asset.duration : 0, rel)
 }
 
 /** Combined fade-in/out gain (0..1) at a clip-local time. */
@@ -39,29 +36,6 @@ export function fadeFactor(
   const tail = clip.duration - rel
   if (fo > 0.001 && tail < fo) f *= Math.max(0, tail / fo)
   return f
-}
-
-/**
- * Auto-crossfade: when clips overlap on the same track, the overlap behaves
- * as a fade-out of the earlier clip into a fade-in of the later one (audio).
- */
-export function overlapFades(track: Track, clip: Clip): { fadeIn: number; fadeOut: number } {
-  let fadeIn = clip.fadeIn ?? 0
-  let fadeOut = clip.fadeOut ?? 0
-  const end = clip.start + clip.duration
-  for (const o of track.clips) {
-    if (o.id === clip.id) continue
-    const oEnd = o.start + o.duration
-    // an earlier clip covers our head — fade in over the overlap
-    if (o.start <= clip.start + 1e-6 && oEnd > clip.start + 1e-6 && oEnd < end - 1e-6) {
-      fadeIn = Math.max(fadeIn, oEnd - clip.start)
-    }
-    // a later clip covers our tail — fade out over the overlap
-    if (o.start > clip.start + 1e-6 && o.start < end - 1e-6 && oEnd >= end - 1e-6) {
-      fadeOut = Math.max(fadeOut, end - o.start)
-    }
-  }
-  return { fadeIn, fadeOut }
 }
 
 /** Visible video layers at time t, in draw order (bottom first). */
@@ -233,6 +207,12 @@ export class MediaPool {
     for (const id of [...this.items.keys()]) if (!keep.has(id)) this.release(id)
   }
 
+  /** Still images never enter the video decoder map. Evict them on the
+   * same schedule even on slideshows that have no video decoder at all. */
+  releasePassed(ends: ReadonlyMap<string, number>, before: number) {
+    for (const id of this.items.keys()) if ((ends.get(id) ?? Infinity) < before) this.release(id)
+  }
+
   private release(id: string) {
     const el = this.items.get(id)
     if (el instanceof HTMLVideoElement) {
@@ -244,6 +224,7 @@ export class MediaPool {
     }
     this.items.delete(id)
     this.srcs.delete(id)
+    this.overrides.delete(id)
   }
 
   pauseAllExcept(activeIds: Set<string>) {
@@ -335,8 +316,12 @@ export function frameSignature(
     drawEdgeEffect: (type: string, g: number, op: number) => parts.push(`G${type}|${g}|${op}`),
     drawTransition: (type: string, p: number, op: number) => parts.push(`T${type}|${p}|${op}`),
     drawLayer: (l: LayerDraw) => parts.push(`L${sig(l)}`),
-    drawLayerFx: (layers: LayerDraw[], blur: number, glows: unknown[], rel: number) =>
-      parts.push(`F${blur}|${JSON.stringify(glows)}|${rel}|${layers.map(sig).join('~')}`)
+    drawLayerFx: (layers: LayerDraw[], blur: number, glows: GlowParams[], rel: number) => {
+      // Only the smoke and particle shaders consume time. A constant blur
+      // must not invalidate every sample of a stationary shutter.
+      const ticking = glows.some((g) => g.speed !== 0 && (g.smoke !== 0 || g.particles > 0.001))
+      parts.push(`F${blur}|${JSON.stringify(glows)}|${ticking ? rel : 0}|${layers.map(sig).join('~')}`)
+    }
   }
   try {
     drawFrame(rec as unknown as Compositor, project, t, pool, frames, blends, packed)
@@ -499,7 +484,7 @@ function drawClipLayer(
     if (clip.kind === 'remotion') {
       // captured fragments draw like any layer — masks/3D/transitions work;
       // uncaptured ones render through the iframe overlay instead
-      const cf = clip.fragmentId ? getCaptureFrame(clip.fragmentId) : null
+      const cf = clip.fragmentId ? getCaptureFrame(clip.id) : null
       if (cf) {
         emit({
           source: null,
@@ -608,6 +593,7 @@ export class Player {
   private onLost: ((e: Event) => void) | null = null
   private onRestored: (() => void) | null = null
   private pool = new MediaPool({ audio: true, proxy: true })
+  private lastSourceTime = new WeakMap<HTMLVideoElement, number>()
   private raf = 0
   /** the window whose rAF drives the loop — see schedule() */
   private view: Window = window
@@ -723,6 +709,7 @@ export class Player {
     this.onLost = null
     this.onRestored = null
     this.pool.dispose()
+    clearTextCache()
     // NB the compositor is NOT disposed: the preview canvas is reused (React
     // remounts it in dev), and Compositor.dispose kills the context a canvas
     // hands out forever — the next mount would get a dead one
@@ -731,6 +718,7 @@ export class Player {
 
   private tick(ts: number) {
     const { project, playhead, playing } = this.hooks.getState()
+    if (this.lastDrawnProject && project.id !== this.lastDrawnProject.id) clearTextCache()
 
     let t = playhead
     if (playing) {
@@ -815,15 +803,25 @@ export class Player {
         // speed, and aim slightly AHEAD so the seek lands on time.
         const speed = clip.speed || 1
         const tolerance = Math.max(0.15, 0.08 * speed)
+        // A cut and a loop wrap are discontinuities even for a source
+        // shorter than the drift tolerance. Seeking ahead on those would
+        // skip the beginning, or land beyond the end of a short source.
+        const previous = this.lastSourceTime.get(el)
+        const enter = el.paused || el.ended || previous === undefined || desired < previous - 1e-6
         if (isAudible && !el.seeking && !el.paused) playbackHealth.drift.set(clip.id, el.currentTime - desired)
-        if (!el.seeking && Math.abs(el.currentTime - desired) > tolerance) {
-          if (!el.paused) playbackHealth.resyncs++
-          el.currentTime = desired + 0.08 * speed
+        if (!el.seeking) {
+          this.lastSourceTime.set(el, desired)
+          if (Math.abs(el.currentTime - desired) > (enter ? 1e-6 : tolerance)) {
+            if (!enter) playbackHealth.resyncs++
+            const ahead = desired + 0.08 * speed
+            el.currentTime = !enter && ahead < (asset?.duration ?? 0) ? ahead : desired
+          }
         }
         if (el.paused) el.play().catch(() => { /* not ready yet */ })
       } else {
+        this.lastSourceTime.delete(el)
         if (!el.paused) el.pause()
-        if (Math.abs(el.currentTime - desired) > 0.04 && el.readyState >= 1 && !el.seeking) {
+        if (Math.abs(el.currentTime - desired) > 1e-6 && el.readyState >= 1 && !el.seeking) {
           el.currentTime = desired
         }
         if (el.seeking) loading = true
@@ -840,7 +838,7 @@ export class Player {
       el.muted = true
       if (!el.paused) el.pause()
       const desired = clipSourceTime(clip, asset, 0)
-      if (Math.abs(el.currentTime - desired) > 0.2 && el.readyState >= 1 && !el.seeking) {
+      if (Math.abs(el.currentTime - desired) > 1e-6 && el.readyState >= 1 && !el.seeking) {
         el.currentTime = desired
       }
     }

@@ -39,10 +39,9 @@ export class Mp4FrameSource {
   private demuxDone = false
   private flushing = false
   private flushedAll = false
-  private fatal = false
+  private fatal: Error | null = null
   private fetchAbort: AbortController | null = null
   private fileOffset = 0
-  private ready = false
   private moovFound = false
   private fileSize = 0
   private triedTail = false
@@ -56,23 +55,31 @@ export class Mp4FrameSource {
   private ctsShift = 0
   private sampleScale = 0
   private scratch: Uint8Array | null = null
+  private signal?: AbortSignal
+  private abort = () => this.close()
+  private lastTargetUs?: number
 
   /** 0.5 for colour-over-matte intermediates — see normalizeColor. */
   private heightScale = 1
 
   static async open(
     asset: MediaAsset,
-    opts?: { alphaPacked?: boolean }
+    opts?: { alphaPacked?: boolean; signal?: AbortSignal }
   ): Promise<Mp4FrameSource | null> {
+    const src = new Mp4FrameSource(asset)
+    const signal = opts?.signal
+    if (signal?.aborted) throw new Error('cancelled')
+    src.signal = signal
+    signal?.addEventListener('abort', src.abort, { once: true })
+    const timer = setTimeout(() => src.close(), 15_000)
     try {
-      const src = new Mp4FrameSource(asset)
       if (opts?.alphaPacked) src.heightScale = 0.5
-      if (await src.init()) return src
-      src.close()
-      return null
-    } catch {
-      return null
-    }
+      if (await src.init() && !src.fatal) return src
+    } catch { /* malformed or unsupported file — try the element decoder */ }
+    finally { clearTimeout(timer) }
+    src.close()
+    if (signal?.aborted) throw new Error('cancelled')
+    return null
   }
 
   private constructor(asset: MediaAsset) {
@@ -86,6 +93,20 @@ export class Mp4FrameSource {
 
   private wait(): Promise<void> {
     return new Promise((r) => this.waiters.push(r))
+  }
+
+  /** Decoder progress can stall independently of the header fetch. Only
+   * enforce a timeout when a frame is requested, never on backpressure. */
+  private async waitForFrame() {
+    if (this.fatal) throw this.fatal
+    const timer = setTimeout(() => this.fail(new Error('decoder stalled')), 15_000)
+    try { await this.wait() } finally { clearTimeout(timer) }
+  }
+
+  private fail(err: unknown) {
+    this.fatal ??= err instanceof Error ? err : new Error(String(err))
+    this.headReject?.(this.fatal)
+    this.kick()
   }
 
   /**
@@ -117,7 +138,7 @@ export class Mp4FrameSource {
         } else if (this.gopBuffer.length) {
           this.gopBuffer.push(chunk)
           if (this.gopBuffer.length > 4000) {
-            this.fatal = true // runaway GOP — bail out to the element path
+            this.fail(new Error('MP4 GOP too long'))
             break
           }
         } // deltas before the first keyframe are undecodable — drop
@@ -172,11 +193,12 @@ export class Mp4FrameSource {
         } catch { /* validated below */ }
         resolve(i)
       }
-      this.file.onError = (e: unknown) => reject(new Error(String(e)))
+      this.file.onError = (e: unknown) => this.fail(e)
       this.headReject = reject
       void this.pump(0)
     }).catch(() => null)
-    if (!info) return false
+    this.headReject = null
+    if (!info || this.fatal) return false
 
     const track = info.videoTracks?.[0]
     if (!track) return false
@@ -188,7 +210,7 @@ export class Mp4FrameSource {
       description: this.description()
     }
     const support = await VideoDecoder.isConfigSupported(config).catch(() => null)
-    if (!support?.supported) return false
+    if (!support?.supported || this.fatal) return false
     this.config = config
     if (this.fragmented) {
       // fragmented streams put moov first, so extraction was armed inside
@@ -205,7 +227,6 @@ export class Mp4FrameSource {
       // re-pumping from the seek offset feeds it everything again, now armed
       this.jump(0)
     }
-    this.ready = true
     return true
   }
 
@@ -231,10 +252,7 @@ export class Mp4FrameSource {
         this.outFrames.push(f)
         this.kick()
       },
-      error: () => {
-        this.fatal = true
-        this.kick()
-      }
+      error: (err) => this.fail(err)
     })
     if (this.config) this.decoder.configure(this.config)
   }
@@ -256,6 +274,7 @@ export class Mp4FrameSource {
         signal: ac.signal,
         headers: { Range: `bytes=${start}-` }
       })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const buf = new Uint8Array(await res.arrayBuffer())
       if (ac.signal.aborted) return
       const ab = buf.buffer.slice(
@@ -265,12 +284,17 @@ export class Mp4FrameSource {
       this.file.appendBuffer(ab)
       if (!this.moovFound) throw new Error('moov not found in the head or the tail')
     } catch (err) {
-      if (!ac.signal.aborted) {
-        if (!this.ready) this.headReject?.(err as Error)
-        else this.fatal = true
-        this.kick()
-      }
+      if (!ac.signal.aborted) this.fail(err)
     }
+  }
+
+  private finishPump() {
+    this.file.flush()
+    if (!this.moovFound) throw new Error('end of input before MP4 metadata')
+    this.demuxDone = true
+    this.finishSkip()
+    this.feed()
+    this.kick()
   }
 
   private async pump(offset: number) {
@@ -279,10 +303,15 @@ export class Mp4FrameSource {
     this.fetchAbort = ac
     this.fileOffset = offset
     try {
+      // MP4Box moves a seek past bytes it already has. On a small, wholly
+      // buffered file this can be exactly EOF. Flush its pending batch
+      // locally — a Range starting at fileSize would be unsatisfiable.
+      if (offset > 0 && offset === this.fileSize) return this.finishPump()
       const res = await fetch(this.url, {
         signal: ac.signal,
         headers: offset > 0 ? { Range: `bytes=${offset}-` } : undefined
       })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       if (!this.fileSize) {
         const len = Number(res.headers.get('content-length') || 0)
         const cr = res.headers.get('content-range')?.match(/\/(\d+)$/)
@@ -290,7 +319,7 @@ export class Mp4FrameSource {
       }
       const reader = res.body!.getReader()
       for (;;) {
-        if (ac.signal.aborted) return
+        if (ac.signal.aborted || this.fatal) return
         // backpressure: stay a bounded distance ahead of the decoder
         if (this.pendingChunks.length > 240) {
           await this.wait()
@@ -320,19 +349,9 @@ export class Mp4FrameSource {
           throw new Error('moov not found in the head or the tail')
         }
       }
-      if (!ac.signal.aborted) {
-        try { this.file.flush() } catch { /* tail garbage */ }
-        this.demuxDone = true
-        this.finishSkip()
-        this.feed()
-        this.kick()
-      }
+      if (!ac.signal.aborted) this.finishPump()
     } catch (err) {
-      if (!ac.signal.aborted) {
-        if (!this.ready) this.headReject?.(err as Error)
-        else this.fatal = true
-        this.kick()
-      }
+      if (!ac.signal.aborted) this.fail(err)
     }
   }
 
@@ -347,10 +366,13 @@ export class Mp4FrameSource {
       dec
         .flush()
         .then(() => {
+          if (this.decoder !== dec) return
           this.flushedAll = true
           this.kick()
         })
-        .catch(() => { /* aborted by a jump — jump() resets the flags */ })
+        .catch((err) => {
+          if (this.decoder === dec) this.fail(err)
+        })
     }
   }
 
@@ -410,19 +432,15 @@ export class Mp4FrameSource {
     try { this.file.stop() } catch { /* replaced below */ }
     const file = MP4Box.createFile()
     this.file = file
-    file.onError = () => {
-      this.fatal = true
-      this.kick()
-    }
+    file.onError = (err: unknown) => this.fail(err)
     file.onSamples = (_id: number, _u: unknown, samples: Sample[]) =>
       this.ingestSamples(file, samples)
     file.onReady = () => {
       try {
         file.setExtractionOptions(this.trackId, null, { nbSamples: 30 })
         file.start()
-      } catch {
-        this.fatal = true
-        this.kick()
+      } catch (err) {
+        this.fail(err)
       }
     }
     this.skipTargetUs = srcT > 0 ? srcT * 1e6 : null
@@ -435,15 +453,18 @@ export class Mp4FrameSource {
    */
   async frameAt(srcT: number): Promise<VideoFrame | null> {
     const target = Math.max(0, srcT) * 1e6
+    const previous = this.lastTargetUs ?? this.current?.timestamp
+    this.lastTargetUs = target
+    if (this.signal?.aborted) throw new Error('cancelled')
     if (!this.started) {
       this.started = true
       // deep in-points skip straight to the nearest keyframe
       if (target > 2e6) this.jump(srcT)
-    } else if (this.current && target < this.current.timestamp - 100_000) {
+    } else if (previous !== undefined && target < previous - 1) {
       this.jump(srcT) // backward (a looping clip wrapped around)
     }
     for (let guard = 0; guard < 100_000; guard++) {
-      if (this.fatal) throw new Error('webcodecs decode failed')
+      if (this.fatal) throw this.fatal
       if (this.current) {
         const end = this.current.timestamp + (this.current.duration ?? 40_000)
         if (target < end) {
@@ -455,7 +476,7 @@ export class Mp4FrameSource {
               this.feed()
             } else if (!this.flushedAll) {
               this.feed()
-              await this.wait()
+              await this.waitForFrame()
               continue
             }
           }
@@ -486,7 +507,7 @@ export class Mp4FrameSource {
         if (this.flushedAll) throw new Error('demux produced no frames')
       }
       this.feed()
-      await this.wait()
+      await this.waitForFrame()
     }
     throw new Error('frame search did not converge')
   }
@@ -541,6 +562,9 @@ export class Mp4FrameSource {
   }
 
   close() {
+    this.signal?.removeEventListener('abort', this.abort)
+    this.fail(new Error('decoder closed'))
+    this.headReject = null
     this.fetchAbort?.abort()
     for (const f of this.outFrames) f.close()
     this.outFrames = []

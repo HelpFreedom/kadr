@@ -10,6 +10,7 @@
 //
 // Times in the results are TIMELINE seconds.
 import { create } from 'zustand'
+import { sourceTimeAt } from '@shared/clipTime'
 import type { Clip, FragmentInspect, Project, TimelineMarker, Track } from '@shared/types'
 import { useEditor } from '@/state/store'
 import { evalAnim } from './anim'
@@ -83,11 +84,36 @@ const fmt = (t: number) => {
   return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`
 }
 
-/** composition second → timeline second for a clip (null outside it) */
-export function toTimeline(clip: Clip, tau: number): number | null {
+/** A source point or interval can be cut at either end, or play more than
+ * once. Clip, loop and review windows are half-open, as in the player. */
+export function visibleSpans(clip: Clip, a: number, b = a, duration?: number,
+  from = clip.start, to = clip.start + clip.duration) {
+  const out: { start: number; end: number; sourceStart: number; sourceEnd: number }[] = []
+  const lo = Math.max(clip.start, from)
+  const hi = Math.min(clip.start + clip.duration, to)
+  if (hi <= lo || b < a) return out
+  const meta = clip.fragmentMeta
+  const len = duration ?? (meta?.fps ? meta.durationInFrames / meta.fps : Infinity)
   const speed = clip.speed || 1
-  const t = clip.start + (tau - (clip.inPoint || 0)) / speed
-  return t >= clip.start - 1e-6 && t <= clip.start + clip.duration + 1e-6 ? t : null
+  const loop = clip.loopStart ?? clip.inPoint
+  const first = Number.isFinite(len) ? sourceTimeAt(clip, len, lo - clip.start)
+    : clip.inPoint + (lo - clip.start) * speed
+  const period = (len - loop) / speed
+  if (!(period > 0) || !(speed > 0) || a >= len || b < loop) return out
+  const firstEnd = lo + (len - first) / speed
+  for (let i = 0; ; i++) {
+    const t = i ? firstEnd + (i - 1) * period : lo
+    if (!(t < hi)) break
+    const base = i ? loop : first
+    const limit = Math.min(len, base + (hi - t) * speed)
+    const sourceStart = Math.max(a, base)
+    const sourceEnd = Math.min(b, limit)
+    if (a === b ? a >= base && a < limit : sourceEnd > sourceStart) {
+      out.push({ start: t + (sourceStart - base) / speed, end: t + (sourceEnd - base) / speed, sourceStart, sourceEnd })
+    }
+    if (len === Infinity || period < 1 / 48000) break
+  }
+  return out
 }
 
 const nearest = (xs: number[], t: number) => {
@@ -301,9 +327,7 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
       const speed = clip.speed || 1
 
       // ---- events against the music --------------------------------------
-      const evs = ins.events
-        .map((e) => ({ ...e, tl: toTimeline(clip, e.t) }))
-        .filter((e): e is typeof e & { tl: number } => e.tl !== null)
+      const evs = ins.events.flatMap((e) => visibleSpans(clip, e.t).map((s) => ({ ...e, tl: s.start })))
       if (evs.length && !beats.length && !warnedNoBeats) {
         warnedNoBeats = true
         issues.push({ kind: 'noBeats', level: 'info', t: 0,
@@ -353,9 +377,8 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
       }
 
       // ---- captions --------------------------------------------------------
-      for (const x of ins.texts) {
-        const t0 = toTimeline(clip, x.from), t1 = toTimeline(clip, x.to)
-        if (t0 === null || t1 === null) continue
+      for (const x of ins.texts) for (const span of visibleSpans(clip, x.from, x.to)) {
+        const { start: t0, end: t1 } = span
         checked.texts++
         const shown = t1 - t0
         const need = readingTime(x.text, x.sub)
@@ -368,7 +391,9 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
           let fastest = 0
           for (let i = 1; i < x.path.length; i++) {
             const [ta, xa, ya] = x.path[i - 1], [tb, xb, yb] = x.path[i]
-            if (tb > ta) fastest = Math.max(fastest, (Math.hypot(xb - xa, yb - ya) / (tb - ta)) * speed)
+            if (tb > ta && tb > span.sourceStart && ta < span.sourceEnd) {
+              fastest = Math.max(fastest, (Math.hypot(xb - xa, yb - ya) / (tb - ta)) * speed)
+            }
           }
           if (fastest > L.textMovePxPerSec) {
             issues.push({ kind: 'textMoving', level: 'warn', t: t0, end: t1, clipId: clip.id, fragmentId: fid,
@@ -388,9 +413,7 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
       // ---- the camera -------------------------------------------------------
       if (ins.camera.length) {
         checked.cameras++
-        for (const j of cameraJerks(ins.camera)) {
-          const a = toTimeline(clip, j.from), b = toTimeline(clip, j.to)
-          if (a === null) continue
+        for (const j of cameraJerks(ins.camera)) for (const { start: a, end: b } of visibleSpans(clip, j.from, j.to)) {
           const what = {
             speedStep: `скорость меняется за один кадр на ${Math.round(j.amount * 100)}% — движение начинается или обрывается без разгона`,
             turnStep: `поворот меняется за один кадр на ${Math.round(j.amount * 100)}% — без разгона`,
@@ -468,12 +491,11 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
 
     // ---- parts passing through each other (3D kit parts; renders every frame) ----
     if (opts.collisions) {
-      const done = new Set<string>()
+      const done = new Map<string, Awaited<ReturnType<typeof window.kadr.fragmentCollide>>>()
       for (const { clip } of clips) {
         const fid = clip.fragmentId!
-        if (done.has(fid)) continue
-        done.add(fid)
-        const r = await window.kadr.fragmentCollide(fid).catch((e) => ({ ok: false as const, error: String((e as Error)?.message ?? e) }))
+        const r = done.get(fid) ?? await window.kadr.fragmentCollide(fid).catch((e) => ({ ok: false as const, error: String((e as Error)?.message ?? e) }))
+        done.set(fid, r)
         if (!r.ok) {
           issues.push({ kind: 'inspectError', level: 'warn', t: clip.start, clipId: clip.id, fragmentId: fid, message: `пересечения в ${fid} не проверить: ${r.error.split('\n')[0]}` })
           continue
@@ -494,9 +516,7 @@ export async function runChecks(opts: { clipIds?: string[]; pixels?: boolean; co
             if (last && f - last[1] <= r.step * 1.5) last[1] = f
             else runs.push([f, f])
           }
-          for (const [f0, f1] of runs) {
-            const a = toTimeline(clip, tau(f0)), b = toTimeline(clip, tau(f1))
-            if (a === null) continue
+          for (const [f0, f1] of runs) for (const { start: a, end: b } of visibleSpans(clip, tau(f0), tau(f1))) {
             issues.push({ kind: 'collision', level: 'warn', t: a, end: b ?? a, clipId: clip.id, fragmentId: fid,
               message: `${p.pair} проходят друг сквозь друга ${fmt(a)}${b && b - a > 0.05 ? '–' + fmt(b) : ''}` })
           }

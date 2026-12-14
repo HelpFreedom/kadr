@@ -35,7 +35,7 @@ export async function normalizeClip(clipId: string, opts?: {
   peakDb?: number
 }): Promise<NormalizeResult> {
   const st = () => useEditor.getState()
-  const p = st().project
+  const { project: p, projectSession } = st()
 
   // linked pair → operate on the twin that actually sounds
   let target = findClip(p, clipId)
@@ -45,6 +45,7 @@ export async function normalizeClip(clipId: string, opts?: {
     if (f && f.track.kind === 'audio') target = f
   }
   const { clip } = target
+  if (target.track.locked) throw new Error('Дорожка заблокирована')
   const asset = clip.assetId ? p.assets.find((a) => a.id === clip.assetId) : null
   if (!asset?.hasAudio) throw new Error('clip has no audio')
   if (clip.gain?.keyframes?.length) {
@@ -56,10 +57,26 @@ export async function normalizeClip(clipId: string, opts?: {
   try {
     const targetLufs = opts?.targetLufs ?? NORMALIZE_TARGET_LUFS
     const peakDb = opts?.peakDb ?? NORMALIZE_PEAK_DB
-    const start = clip.inPoint || 0
+    const start = clip.loopStart ?? clip.inPoint ?? 0
     const used = clip.duration * (clip.speed || 1)
-    const dur = asset.duration > 0 ? Math.min(used, Math.max(0.1, asset.duration - start)) : used
-    const { i, tp } = await window.kadr.measureLoudness(asset.path, start, dur)
+    // If a split loop still crosses the end, measure one complete turn.
+    // For an ordinary trim use only the audible source range.
+    const wraps = asset.duration > 0 && clip.inPoint + used > asset.duration
+    const from = wraps ? start : clip.inPoint
+    const dur = wraps ? asset.duration - from : used
+    const { i, tp } = await window.kadr.measureLoudness(asset.path, from, dur)
+
+    const live = st()
+    const found = findClip(live.project, clip.id)
+    const now = found?.clip
+    const source = live.project.assets.find((a) => a.id === asset.id)
+    if (live.projectSession !== projectSession || !now || found.track.locked ||
+        now.assetId !== asset.id || source?.path !== asset.path || source.duration !== asset.duration ||
+        now.inPoint !== clip.inPoint || now.loopStart !== clip.loopStart ||
+        now.duration !== clip.duration || now.speed !== clip.speed || now.linkId !== clip.linkId ||
+        now.gain.value !== clip.gain.value || now.gain.keyframes?.length) {
+      throw new Error('Во время измерения изменился проект, клип или его громкость. Нормализация отменена.')
+    }
 
     let gainDb = targetLufs - i
     const peakLimited = tp + gainDb > peakDb

@@ -272,7 +272,7 @@ try {
 } finally {
   // the project may be gone (page reloaded) — clean up by id
   // the project may be gone (the page reloaded): delete by id, through main
-  for (const f of made) await ed.ev(`window.kadr.fragmentDelete('${f}').then(() => 1, () => 0)`).catch(() => {})
+  for (const f of made) await ed.ev(`window.kadrEditor.deleteFragment('${f}').then(() => 1, () => 0)`).catch(() => {})
   rmSync(DIR, { recursive: true, force: true })
   ed.close()
 }

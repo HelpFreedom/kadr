@@ -197,7 +197,7 @@ try {
   const lane = await ed.ev(`({ ev: document.querySelectorAll('.tl-event').length, big: document.querySelectorAll('.tl-event.big').length, warn: document.querySelectorAll('.tl-event-warn').length })`)
   check('the events are drawn along the clip, with the problems marked', lane.ev === 5 && lane.big === 2 && lane.warn >= 5, JSON.stringify(lane))
 } finally {
-  for (const f of made) await ed.ev(`window.kadr.fragmentDelete('${f}').then(() => 1, () => 0)`).catch(() => {})
+  for (const f of made) await ed.ev(`window.kadrEditor.deleteFragment('${f}').then(() => 1, () => 0)`).catch(() => {})
   rmSync(DIR, { recursive: true, force: true })
   ed.close()
 }

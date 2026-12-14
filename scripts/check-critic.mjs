@@ -231,7 +231,8 @@ const D = (t, extra = {}) => ({ t, severity: 'high', what: 'текст не чи
   check('the report names the range and the defect with its time', md.includes('# Критик: 1:12.50–1:30.00') && md.includes('### d1 · серьёзно · 1:15.25'))
   check('… links its sheets relative to its folder', md.includes('](film_sheet_1.png)') && md.includes('](/elsewhere/x%20y.png)'))
   check('… keeps the critic\'s note', md.includes('Заметка критика: финал торопится'))
-  check('the report\'s file name sorts by time and says the range', /^critic_\d{4}-\d\d-\d\d_\d{4}_72,5-90,0s\.md$/.test(C.reportName(a.chain)), C.reportName(a.chain))
+  check('the report\'s file name sorts by time and says the range', /^critic_\d{4}-\d\d-\d\d_\d{4}_72,5-90,0s_\d+_r\d+\.md$/.test(C.reportName(a.chain)), C.reportName(a.chain))
+  check('two reviews of the same range keep distinct reports', C.reportName(a.chain) !== C.reportName({ ...a.chain, id: 'r100' }))
 }
 
 console.log(fails ? `\n${fails} FAILED` : '\nall passed')

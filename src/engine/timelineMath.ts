@@ -52,11 +52,13 @@ export function waveWindow(wf: WaveBins, k: number): { max: Uint8Array; rms: Uin
  * after `span` seconds. `vis0` = the slice's left edge, clip-local CSS px.
  */
 export function waveColumns(wf: WaveBins, o: {
-  cw: number; vis0: number; dpr: number; zoom: number; speed: number; inPoint: number; span: number
+  cw: number; vis0: number; dpr: number; zoom: number; speed: number; inPoint: number; loopStart?: number; span: number
 }): { peak: Uint8Array; rms: Uint8Array } {
   const peakOut = new Uint8Array(o.cw)
   const rmsOut = new Uint8Array(o.cw)
   const srcPerPx = o.speed / (o.zoom * o.dpr)
+  const start = o.loopStart ?? o.inPoint
+  const phase = o.inPoint - start
   const n = wf.max.length
   // Two windows of 2^k cover a range of L bins exactly when 2^k ≤ L < 2^(k+1),
   // so k is taken per pixel from ITS range: neighbouring pixels differ by a bin
@@ -66,7 +68,7 @@ export function waveColumns(wf: WaveBins, o: {
   const wins: ({ max: Uint8Array; rms: Uint8Array } | undefined)[] = []
   for (let x = 0; x < o.cw; x++) {
     const localT = (o.vis0 + x / o.dpr) / o.zoom
-    const srcT = o.inPoint + ((localT * o.speed) % o.span)
+    const srcT = start + ((phase + localT * o.speed) % o.span)
     const i0 = Math.floor(srcT * wf.rate)
     const i1 = Math.min(n, Math.max(i0 + 1, Math.ceil((srcT + srcPerPx) * wf.rate)))
     let peak = 0

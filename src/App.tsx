@@ -19,86 +19,14 @@ import { DebugPanel } from './components/DebugPanel'
 import { StoragePanel } from './components/StoragePanel'
 import { Icon } from './components/icons'
 import { Modal, modalsOpen } from './components/Modal'
-import { rememberProject } from './engine/storage'
+import { createProject, openProject, saveProject, saveProjectAs, wireDocumentClose } from './engine/documents'
+import { useSaveUi } from './state/saveUi'
 import { usePopout, previewHost, setPreviewSlot, dockPreviewWindow } from './engine/popout'
-import { useEditor, newProject } from './state/store'
+import { useEditor } from './state/store'
 import { dropPayload, dropUsable, importDrop, importFiles } from './engine/mediaImport'
-import { syncProjectFragments } from './engine/fragments'
 import { useT, type TKey } from './i18n'
-import { create } from 'zustand'
-import { baseOf } from '@shared/paths'
-import type { AiProvider, Project } from '@shared/types'
+import type { AiProvider } from '@shared/types'
 import { logError, useLog } from '@/engine/log'
-
-// Save feedback: which project snapshot is on disk (the dirty dot) and a
-// transient "saved" flash in the topbar.
-const useSaveUi = create<{
-  savedProject: Project | null
-  flash: { key: TKey; detail: string; error: boolean } | null
-}>(() => ({ savedProject: null, flash: null }))
-
-let flashTimer: ReturnType<typeof setTimeout> | undefined
-function flashSave(key: TKey, detail: string, error = false) {
-  useSaveUi.setState({ flash: { key, detail, error } })
-  clearTimeout(flashTimer)
-  flashTimer = setTimeout(() => useSaveUi.setState({ flash: null }), 3000)
-}
-
-/** remember what's on disk now — the dirty dot goes away until the next edit */
-export function markProjectSaved(p: Project) {
-  useSaveUi.setState({ savedProject: p })
-}
-
-async function writeAndConfirm(path: string) {
-  const s = useEditor.getState()
-  try {
-    await window.kadr.writeProject(path, s.project)
-    s.setProjectPath(path)
-    markProjectSaved(s.project)
-    flashSave('saved', baseOf(path))
-    void rememberProject(path)
-    // fragments follow the project: loose workspace folders move next to
-    // the .kadr file (first save, save-as to a new place)
-    void syncProjectFragments(s.project, path)
-  } catch (err) {
-    flashSave('saveError', String(err), true)
-  }
-}
-
-async function saveProject() {
-  const s = useEditor.getState()
-  let path = s.projectPath
-  if (!path) {
-    path = await window.kadr.saveProjectDialog(s.project.name)
-    if (!path) return
-  }
-  await writeAndConfirm(path)
-}
-
-/** Always ask for a (new) location; the project lives there from now on. */
-async function saveProjectAs() {
-  const s = useEditor.getState()
-  const path = await window.kadr.saveProjectDialog(s.project.name)
-  if (!path) return
-  await writeAndConfirm(path)
-}
-
-async function openProject() {
-  const path = await window.kadr.openProjectDialog()
-  if (!path) return
-  await openProjectAt(path)
-}
-
-/** Open a .kadr file exactly as «Открыть проект» does (also kadrEditor.openProject). */
-export async function openProjectAt(path: string) {
-  const p = await window.kadr.readProject(path)
-  useEditor.getState().setProject(p, path)
-  markProjectSaved(useEditor.getState().project)
-  void rememberProject(path)
-  // restore workspace symlinks for fragments living next to the .kadr file
-  // (project moved from another machine / cleaned workspace)
-  void syncProjectFragments(useEditor.getState().project, path)
-}
 
 const TL_MIN = 160
 
@@ -108,13 +36,10 @@ export default function App() {
   const project = useEditor((s) => s.project)
   const savedProject = useSaveUi((s) => s.savedProject)
   const flash = useSaveUi((s) => s.flash)
-  // a fresh (empty) session isn't "unsaved work" yet
   useEffect(() => { refreshTtsKey() }, [])
 
-  useEffect(() => {
-    if (useSaveUi.getState().savedProject === null) markProjectSaved(useEditor.getState().project)
-  }, [])
-  const dirty = savedProject !== null && project !== savedProject
+  useEffect(wireDocumentClose, [])
+  const dirty = project !== savedProject
   const undoLabel = useEditor((s) => s.past[s.past.length - 1]?.label)
   const redoLabel = useEditor((s) => s.future[0]?.label)
   const [tlHeight, setTlHeight] = useState(() =>
@@ -211,7 +136,7 @@ export default function App() {
           // nothing copied inside the editor — try the OS clipboard:
           // copied files or a copied image (e.g. from Telegram/browser)
           void window.kadr.clipboardMedia().then((paths) => {
-            if (paths.length) {
+            if (paths.length && useEditor.getState().projectSession === s.projectSession) {
               return importFiles(paths, { trackId: null, at: useEditor.getState().playhead })
             }
           }).catch((err) => logError('буфер обмена', 'вставить не удалось', err))
@@ -330,10 +255,7 @@ export default function App() {
         <span className="bar-group">
           <button
             data-act="new-project"
-            onClick={() => {
-              useEditor.getState().setProject(newProject())
-              markProjectSaved(useEditor.getState().project)
-            }}
+            onClick={createProject}
           >
             <Icon name="filePlus" /> {t('newProject')}
           </button>

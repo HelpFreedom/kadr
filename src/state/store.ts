@@ -4,6 +4,7 @@ import type {
   VoiceRun, AudioDefect, DefectState, TimelineMarker, MusicSectionLabel, Effect
 } from '@shared/types'
 import { isMusicMarker } from '@shared/types'
+import { sourceTimeAt } from '@shared/clipTime'
 import { EASINGS } from '@/engine/anim'
 
 export const uid = () => Math.random().toString(36).slice(2, 10)
@@ -68,6 +69,9 @@ export function projectDuration(p: Project): number {
   for (const t of p.tracks) for (const c of t.clips) end = Math.max(end, c.start + c.duration)
   return end
 }
+
+/** Keep one frame editable even on a 60/120 fps timeline. */
+export const minClipDuration = (fps: number) => Math.min(0.05, 1 / (fps || 30))
 
 export function findClip(p: Project, clipId: string): { track: Track; clip: Clip } | null {
   for (const track of p.tracks) {
@@ -197,6 +201,9 @@ export function sanitizeProject(p: Project): Project {
       for (const k of ['start', 'duration', 'inPoint'] as const)
         if (!Number.isFinite(c[k])) c[k] = 0
       if (!Number.isFinite(c.speed) || c.speed <= 0) c.speed = 1
+      if (c.loopStart !== undefined && (!Number.isFinite(c.loopStart) || c.loopStart < 0 || c.loopStart > c.inPoint)) {
+        delete c.loopStart
+      }
       c.transform = { ...newClipDefaults().transform, ...(c.transform ?? {}) }
       c.gain = anim(c.gain, 1)
       c.effects = sanitizeEffects(c.effects)
@@ -292,16 +299,16 @@ export function snapPoints(
   playhead: number,
   beats: boolean = useSettings.getState().snapBeats
 ): number[] {
-  const ex = Array.isArray(exclude) ? exclude : [exclude]
+  const ex = new Set(Array.isArray(exclude) ? exclude : [exclude])
   const pts = [0, playhead]
   for (const t of p.tracks) {
     for (const c of t.clips) {
-      if (ex.includes(c.id)) continue
+      if (ex.has(c.id)) continue
       pts.push(c.start, c.start + c.duration)
     }
   }
   for (const m of p.markers ?? []) {
-    if (ex.includes(m.id)) continue
+    if (ex.has(m.id)) continue
     if (isMusicMarker(m) && !beats) continue
     pts.push(m.time)
     // a pause is snapped to at both ends (a cut lands where the music returns)
@@ -491,6 +498,8 @@ interface HistEntry {
 
 interface EditorState {
   project: Project
+  /** Incremented on every open/new, even if the same project is reopened. */
+  projectSession: number
   projectPath: string | null
   selection: string[]
   playhead: number
@@ -560,6 +569,8 @@ interface EditorState {
   removeText(id: string): void
   /** place a remotion fragment clip on the topmost free video track */
   insertFragmentClip(fragmentId: string, meta: FragmentSpec, start: number, duration: number): string
+  /** Remove all timeline instances in a single transaction. Keeps the files. */
+  removeFragmentClips(fragmentId: string): void
   /** Patch asset metadata (e.g. a freshly built proxy path); no history. */
   updateAsset(assetId: string, patch: Partial<MediaAsset>): void
   addTrack(kind: TrackKind): void
@@ -670,9 +681,8 @@ const cloneAsset = (a: MediaAsset): MediaAsset => {
 }
 
 /**
- * Deep copy of a project. Every mutation makes one and so does every history
- * entry, i.e. twice per edit, so its cost is felt directly in the hand holding
- * the mouse — and its size is what the undo stack retains.
+ * Deep copy for history and bulk mutations. Frequent drag updates instead
+ * replace changed branches, keeping both undo snapshots and inputs intact.
  *
  * Everything is copied except the assets' derived blobs, which are shared.
  * They are almost the whole project: on a real 78 MB project the waveforms are
@@ -699,8 +709,54 @@ const cloneProject = (p: Project): Project => {
   return out as unknown as Project
 }
 
+/** Change just the target clip(s). The callback receives a shallow copy and
+ * replaces nested fields (e.g. shiftClipAnims builds new keyframe arrays).
+ * History snapshots remain independent copies, including for script edits. */
+function editClips(s: EditorState, clipId: string, linked: boolean, edit: (clip: Clip) => void) {
+  const { project } = s
+  const ids = linked ? new Set(withLinked(project, [clipId])) : null
+  let changed = false
+  const tracks = project.tracks.map((t) => {
+    if (linked && t.locked) return t
+    let clips: Clip[] | undefined
+    for (let i = 0; i < t.clips.length; i++) {
+      const c = t.clips[i]
+      if (ids ? !ids.has(c.id) : c.id !== clipId) continue
+      clips ??= t.clips.slice()
+      clips[i] = { ...c }
+      edit(clips[i])
+      changed = true
+    }
+    return clips ? { ...t, clips } : t
+  })
+  return changed ? { project: { ...project, tracks } } : s
+}
+
+/** Shift the source entry point without shortening the period of a loop.
+ * A normal (non-looping) trim still chooses where any future loop begins. */
+function advanceSource(p: Project, c: Clip, delta: number) {
+  const meta = c.fragmentMeta
+  const asset = c.assetId ? p.assets.find((a) => a.id === c.assetId) : undefined
+  const duration = c.kind === 'remotion' && meta ? meta.durationInFrames / meta.fps
+    : asset && asset.kind !== 'image' ? asset.duration : 0
+  const speed = c.speed || 1
+  if (duration > 0 && (c.loopStart !== undefined || c.inPoint + c.duration * speed > duration + 1e-9)) {
+    c.loopStart ??= c.inPoint
+    c.inPoint = sourceTimeAt(c, duration, delta)
+  } else {
+    c.inPoint = Math.max(0, c.inPoint + delta * speed)
+  }
+}
+
+function freshLink(links: Map<string, string>, old?: string) {
+  if (!old) return undefined
+  if (!links.has(old)) links.set(old, uid())
+  return links.get(old)
+}
+
 export const useEditor = create<EditorState>((set, get) => ({
   project: newProject(),
+  projectSession: 0,
   projectPath: null,
   selection: [],
   playhead: 0,
@@ -718,10 +774,12 @@ export const useEditor = create<EditorState>((set, get) => ({
   future: [],
 
   setProject: (project, path = null) =>
-    set({
+    set((s) => ({
       project: sanitizeProject(project), projectPath: path, past: [], future: [],
+      projectSession: s.projectSession + 1, clipboard: [],
+      animClipId: null, motionTrackId: null, kfMarker: null,
       selection: [], playhead: 0, playing: false, range: null
-    }),
+    })),
   setProjectPath: (projectPath) => set({ projectPath }),
 
   pushHistory: (label) =>
@@ -802,15 +860,26 @@ export const useEditor = create<EditorState>((set, get) => ({
       return t + d
     }
 
+    const oldDuration = s.project.assets.find((a) => a.id === oldAssetId)?.duration ?? 0
     const affected: Array<{ clip: Clip; track: Track; oldStart: number; oldEnd: number
-                            inPoint: number; duration: number }> = []
+                            inPoint: number; loopStart?: number; duration: number }> = []
     for (const track of s.project.tracks) {
       for (const clip of track.clips) {
         if (clip.assetId !== oldAssetId) continue
         const speed = clip.speed || 1
         const a = remap(clip.inPoint)
-        const b = remap(clip.inPoint + clip.duration * speed)
-        if (a === null || b === null || b <= a) {
+        const end = clip.inPoint + clip.duration * speed
+        const start = clip.loopStart ?? clip.inPoint
+        const loopStart = clip.loopStart === undefined ? a : remap(start)
+        let b = remap(end)
+        if (oldDuration > start && end > oldDuration + 1e-9 && loopStart !== null) {
+          // Each turn includes its own copy of any replaced phrase.
+          const last = sourceTimeAt(clip, oldDuration, clip.duration)
+          const turns = Math.round((end - last) / (oldDuration - start))
+          const mappedLast = remap(last)
+          b = mappedLast === null ? null : mappedLast + turns * (newDuration - loopStart)
+        }
+        if (a === null || b === null || loopStart === null || b <= a) {
           // a clip edge sits inside the phrase being replaced: there is no
           // honest answer for where it should land, so we refuse instead of
           // silently mangling the cut the user made
@@ -818,7 +887,8 @@ export const useEditor = create<EditorState>((set, get) => ({
             'автоматически починить нельзя. Сведите озвучку в один клип или снимите разрез.' }
         }
         affected.push({ clip, track, oldStart: clip.start, oldEnd: clip.start + clip.duration,
-                        inPoint: a, duration: (b - a) / speed })
+                        inPoint: a, duration: (b - a) / speed,
+                        loopStart: clip.loopStart === undefined ? undefined : loopStart })
       }
     }
     if (!affected.length) return { error: 'на таймлайне нет клипов этой озвучки' }
@@ -854,6 +924,7 @@ export const useEditor = create<EditorState>((set, get) => ({
           if (mine) {
             c.assetId = newAsset.id
             c.inPoint = mine.inPoint
+            if (mine.loopStart !== undefined) c.loopStart = mine.loopStart
             c.duration = mine.duration
             c.start = mine.oldStart + shiftFor(mine.oldStart)
             continue
@@ -1069,13 +1140,35 @@ export const useEditor = create<EditorState>((set, get) => ({
     return clipId
   },
 
+  removeFragmentClips: (fragmentId) =>
+    set((s) => {
+      const ids = new Set<string>()
+      const tracks = s.project.tracks.map((t) => {
+        const clips = t.clips.filter((c) => {
+          if (c.kind !== 'remotion' || c.fragmentId !== fragmentId) return true
+          if (t.locked) throw new Error(`Дорожка «${t.name}» заблокирована. Фрагмент оставлен на таймлайне.`)
+          ids.add(c.id)
+          return false
+        })
+        return clips.length === t.clips.length ? t : { ...t, clips }
+      })
+      if (!ids.size) return s
+      return {
+        past: [...s.past.slice(-49), { project: cloneProject(s.project), label: 'hDelete' }],
+        future: [],
+        project: { ...s.project, tracks },
+        selection: s.selection.filter((id) => !ids.has(id)),
+        animClipId: s.animClipId && ids.has(s.animClipId) ? null : s.animClipId
+      }
+    }),
+
   updateAsset: (assetId, patch) =>
     set((s) => {
-      const p = cloneProject(s.project)
-      const a = p.assets.find((x) => x.id === assetId)
-      if (!a) return s
-      Object.assign(a, patch)
-      return { project: p }
+      const idx = s.project.assets.findIndex((a) => a.id === assetId)
+      if (idx < 0) return s
+      const assets = s.project.assets.slice()
+      assets[idx] = { ...assets[idx], ...patch }
+      return { project: { ...s.project, assets } }
     }),
 
   addTrack: (kind) => {
@@ -1091,30 +1184,29 @@ export const useEditor = create<EditorState>((set, get) => ({
     get().pushHistory('hMarker')
     const id = uid()
     set((s) => {
-      const p = cloneProject(s.project)
-      p.markers ??= []
-      const n = p.markers.reduce((m, x) => Math.max(m, parseInt(x.label, 10) || 0), 0) + 1
-      p.markers.push({ id, time: Math.max(0, time), label: String(n) })
-      return { project: p }
+      const markers = s.project.markers ?? []
+      const n = markers.reduce((m, x) => Math.max(m, parseInt(x.label, 10) || 0), 0) + 1
+      return { project: { ...s.project, markers: [...markers, { id, time: Math.max(0, time), label: String(n) }] } }
     })
     return id
   },
 
   moveMarker: (id, time) =>
     set((s) => {
-      const m0 = s.project.markers?.find((x) => x.id === id)
-      if (!m0) return {}
-      const p = cloneProject(s.project)
-      p.markers!.find((x) => x.id === id)!.time = Math.max(0, time)
-      return { project: p }
+      const prev = s.project.markers ?? []
+      const idx = prev.findIndex((x) => x.id === id)
+      const next = Math.max(0, time)
+      if (idx < 0 || !Number.isFinite(next) || prev[idx].time === next) return s
+      const markers = prev.slice()
+      markers[idx] = { ...prev[idx], time: next }
+      return { project: { ...s.project, markers } }
     }),
 
   removeMarker: (id) => {
     get().pushHistory('hMarkerDelete')
     set((s) => {
-      const p = cloneProject(s.project)
-      p.markers = (p.markers ?? []).filter((x) => x.id !== id)
-      return { project: p }
+      const markers = (s.project.markers ?? []).filter((x) => x.id !== id)
+      return { project: { ...s.project, markers } }
     })
   },
 
@@ -1125,8 +1217,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     const hi = Math.max(range.start, range.end) + 1e-6
     const num = (x: unknown) => (Number.isFinite(x) ? Number(x) : undefined)
     set((s) => {
-      const p = cloneProject(s.project)
-      const kept = (p.markers ?? []).filter((m) => !isMusicMarker(m) || m.time < lo || m.time > hi)
+      const kept = (s.project.markers ?? []).filter((m) => !isMusicMarker(m) || m.time < lo || m.time > hi)
       const added: TimelineMarker[] = ok.map((b) => ({
         id: uid(),
         time: b.time,
@@ -1149,8 +1240,8 @@ export const useEditor = create<EditorState>((set, get) => ({
         if (!(pz.end > pz.start)) continue
         added.push({ id: uid(), time: Math.max(0, pz.start), end: pz.end, label: '', kind: 'pause' })
       }
-      p.markers = [...kept, ...added].sort((a, b) => a.time - b.time)
-      return { project: p }
+      const markers = [...kept, ...added].sort((a, b) => a.time - b.time)
+      return { project: { ...s.project, markers } }
     })
     return ok.length
   },
@@ -1162,9 +1253,8 @@ export const useEditor = create<EditorState>((set, get) => ({
     if (!doomed) return 0
     get().pushHistory('hBeatsClear')
     set((s) => {
-      const p = cloneProject(s.project)
-      p.markers = (p.markers ?? []).filter((m) => !isMusicMarker(m) || !inRange(m.time))
-      return { project: p }
+      const markers = (s.project.markers ?? []).filter((m) => !isMusicMarker(m) || !inRange(m.time))
+      return { project: { ...s.project, markers } }
     })
     return doomed
   },
@@ -1234,20 +1324,21 @@ export const useEditor = create<EditorState>((set, get) => ({
 
   moveTrack: (trackId, toIndex) =>
     set((s) => {
-      const p = cloneProject(s.project)
-      const from = p.tracks.findIndex((t) => t.id === trackId)
-      if (from < 0 || toIndex < 0 || toIndex >= p.tracks.length || from === toIndex) return s
-      const [tr] = p.tracks.splice(from, 1)
-      p.tracks.splice(toIndex, 0, tr)
-      return { project: p }
+      const from = s.project.tracks.findIndex((t) => t.id === trackId)
+      if (from < 0 || toIndex < 0 || toIndex >= s.project.tracks.length || from === toIndex) return s
+      const tracks = s.project.tracks.slice()
+      const [tr] = tracks.splice(from, 1)
+      tracks.splice(toIndex, 0, tr)
+      return { project: { ...s.project, tracks } }
     }),
 
   updateTrack: (trackId, patch) =>
     set((s) => {
-      const p = cloneProject(s.project)
-      const t = p.tracks.find((t) => t.id === trackId)
-      if (t) Object.assign(t, patch)
-      return { project: p }
+      const idx = s.project.tracks.findIndex((t) => t.id === trackId)
+      if (idx < 0) return s
+      const tracks = s.project.tracks.slice()
+      tracks[idx] = { ...tracks[idx], ...patch }
+      return { project: { ...s.project, tracks } }
     }),
 
   insertClipFromAsset: (assetId, trackId, at) =>
@@ -1309,32 +1400,17 @@ export const useEditor = create<EditorState>((set, get) => ({
   },
 
   setClipSpeed: (clipId, speed, duration, start) =>
-    set((s) => {
-      const p = cloneProject(s.project)
-      // linked partners change tempo together
-      for (const f of withLinked(p, [clipId])
-        .map((id) => findClip(p, id))
-        .filter((x): x is NonNullable<typeof x> => !!x && !x.track.locked)) {
-        const c = f.clip
-        const oldSpeed = c.speed || 1
-        rescaleClipAnims(c, oldSpeed / speed)
-        c.speed = speed
-        c.duration = duration
-        if (start !== undefined) c.start = Math.max(0, start)
-      }
-      return { project: p }
-    }),
+    set((s) => editClips(s, clipId, true, (c) => {
+      rescaleClipAnims(c, (c.speed || 1) / speed)
+      c.speed = speed
+      c.duration = duration
+      if (start !== undefined) c.start = Math.max(0, start)
+    })),
 
   setClipDuration: (clipId, duration) =>
-    set((s) => {
-      const p = cloneProject(s.project)
-      for (const f of withLinked(p, [clipId])
-        .map((id) => findClip(p, id))
-        .filter((x): x is NonNullable<typeof x> => !!x && !x.track.locked)) {
-        f.clip.duration = Math.max(0.05, duration)
-      }
-      return { project: p }
-    }),
+    set((s) => editClips(s, clipId, true, (c) => {
+      c.duration = Math.max(minClipDuration(s.project.fps), duration)
+    })),
 
   setTransition: (clipId, type) => {
     get().pushHistory('hTransition')
@@ -1417,95 +1493,108 @@ export const useEditor = create<EditorState>((set, get) => ({
   },
 
   updateClip: (clipId, patch) =>
-    set((s) => {
-      const p = cloneProject(s.project)
-      const f = findClip(p, clipId)
-      if (f) {
-        Object.assign(f.clip, patch)
-        // every patch passes here — the Inspector's and a script's alike
-        if ('effects' in patch) f.clip.effects = sanitizeEffects(patch.effects)
+    set((s) => editClips(s, clipId, false, (c) => {
+      // Replacing the underlying source cannot inherit an old loop origin.
+      if (!('loopStart' in patch) && (('assetId' in patch && patch.assetId !== c.assetId) ||
+          ('fragmentId' in patch && patch.fragmentId !== c.fragmentId))) delete c.loopStart
+      Object.assign(c, patch)
+      if (c.loopStart !== undefined && (!Number.isFinite(c.loopStart) || c.loopStart < 0 || c.loopStart > c.inPoint)) {
+        delete c.loopStart
       }
-      return { project: p }
-    }),
+      // every patch passes here — the Inspector's and a script's alike
+      if ('effects' in patch) c.effects = sanitizeEffects(patch.effects)
+    })),
 
   setClipStarts: (entries) =>
     set((s) => {
-      const p = cloneProject(s.project)
-      for (const e of entries) {
-        const f = findClip(p, e.id)
-        if (!f || f.track.locked) continue
-        f.clip.start = Math.max(0, e.start)
-        if (e.trackId && e.trackId !== f.track.id) {
-          const dst = p.tracks.find((t) => t.id === e.trackId)
-          if (dst && dst.kind === f.track.kind && !dst.locked) {
-            f.track.clips = f.track.clips.filter((c) => c.id !== e.id)
-            dst.clips.push(f.clip)
+      if (!entries.length) return s
+      // One pass over the original clips. Defer incoming clips until the
+      // end so a lane swap cannot visit a moved clip twice.
+      const moves = new Map(entries.map((e) => [e.id, e]))
+      const lanes = new Map(s.project.tracks.map((t) => [t.id, t]))
+      const arriving = new Map<string, Clip[]>()
+      let changed = false
+      const tracks = s.project.tracks.map((track) => {
+        if (track.locked) return track
+        let clips: Clip[] | undefined
+        for (let i = 0; i < track.clips.length; i++) {
+          const c = track.clips[i]
+          const e = moves.get(c.id)
+          const dst = e?.trackId ? lanes.get(e.trackId) : undefined
+          const transfer = dst && dst !== track && dst.kind === track.kind && !dst.locked
+          if (!e || !Number.isFinite(e.start) || (!transfer && c.start === Math.max(0, e.start))) {
+            clips?.push(c)
+            continue
           }
+          changed = true
+          clips ??= track.clips.slice(0, i)
+          const moved = { ...c, start: Math.max(0, e.start) }
+          if (transfer) {
+            const incoming = arriving.get(dst.id) ?? []
+            incoming.push(moved)
+            arriving.set(dst.id, incoming)
+          } else clips.push(moved)
         }
+        return clips ? { ...track, clips } : track
+      })
+      if (!changed) return s
+      for (let i = 0; i < tracks.length; i++) {
+        const incoming = arriving.get(tracks[i].id)
+        if (incoming) tracks[i] = { ...tracks[i], clips: tracks[i].clips.concat(incoming) }
       }
-      return { project: p }
+      return { project: { ...s.project, tracks } }
     }),
 
-  moveClip: (clipId, trackId, start) =>
-    set((s) => {
-      const p = cloneProject(s.project)
-      const f = findClip(p, clipId)
-      const dst = p.tracks.find((t) => t.id === trackId)
-      if (!f || !dst || dst.locked) return s
-      if (dst.kind !== f.track.kind) return s
-      f.track.clips = f.track.clips.filter((c) => c.id !== clipId)
-      f.clip.start = Math.max(0, start)
-      dst.clips.push(f.clip)
-      return { project: p }
-    }),
+  moveClip: (clipId, trackId, start) => {
+    const s = get()
+    const f = findClip(s.project, clipId)
+    const dst = s.project.tracks.find((t) => t.id === trackId)
+    if (!f || !dst || dst.locked || dst.kind !== f.track.kind) return
+    s.setClipStarts([{ id: clipId, trackId, start }])
+  },
 
   trimClip: (clipId, edge, time) =>
     set((s) => {
-      const p = cloneProject(s.project)
-      const first = findClip(p, clipId)
+      const first = findClip(s.project, clipId)
       if (!first || first.track.locked) return s
-      // linked partners trim together
-      const targets = withLinked(p, [clipId])
-        .map((id) => findClip(p, id))
-        .filter((x): x is NonNullable<typeof x> => !!x && !x.track.locked)
-      for (const f of targets) {
-        const c = f.clip
+      const minimum = minClipDuration(s.project.fps)
+      return editClips(s, clipId, true, (c) => {
         const speed = c.speed || 1
-        const asset = c.assetId ? p.assets.find((a) => a.id === c.assetId) : undefined
+        const asset = c.assetId ? s.project.assets.find((a) => a.id === c.assetId) : undefined
         if (edge === 'in') {
           const end = c.start + c.duration
-          let ns = Math.min(Math.max(0, time), end - 0.05)
+          let ns = Math.max(0, Math.min(time, end - minimum))
           let delta = ns - c.start
-          // can't reveal media before the source start
-          if (c.inPoint + delta * speed < 0) {
+          // A split loop can continue into its previous turn. A regular
+          // source may only be extended back to its first frame.
+          if (c.loopStart === undefined && c.inPoint + delta * speed < 0) {
             delta = -c.inPoint / speed
             ns = c.start + delta
           }
-          c.inPoint += delta * speed
+          advanceSource(s.project, c, delta)
           c.start = ns
           c.duration = end - ns
-          shiftClipAnims(c, -delta) // keyframes stay glued to the content
+          shiftClipAnims(c, -delta)
         } else {
-          let nd = Math.max(0.05, time - c.start)
+          let nd = Math.max(minimum, time - c.start)
           if (asset && asset.kind !== 'image') {
-            // edge trim never reveals more than the source (unless already looping)
             const maxOut = Math.max((asset.duration - c.inPoint) / speed, c.duration)
             if (nd > maxOut) nd = maxOut
           }
           c.duration = nd
         }
-      }
-      return { project: p }
+      })
     }),
 
   splitAtPlayhead: () => {
     const s = get()
     const t = s.playhead
-    const selIds = s.selection.length ? withLinked(s.project, s.selection) : []
+    const minimum = Math.min(0.02, minClipDuration(s.project.fps)) - 1e-6
+    const selIds = new Set(s.selection.length ? withLinked(s.project, s.selection) : [])
     const targets = s.project.tracks.flatMap((tr) =>
       tr.locked ? [] : tr.clips.filter((c) =>
-        (selIds.length === 0 || selIds.includes(c.id)) &&
-        t > c.start + 0.02 && t < c.start + c.duration - 0.02
+        (!selIds.size || selIds.has(c.id)) &&
+        t > c.start + minimum && t < c.start + c.duration - minimum
       )
     )
     if (!targets.length) return
@@ -1520,23 +1609,12 @@ export const useEditor = create<EditorState>((set, get) => ({
         if (!f) continue
         const c = f.clip
         const offset = t - c.start
-        let rightLink: string | undefined
-        if (c.linkId) {
-          if (!rightLinks.has(c.linkId)) rightLinks.set(c.linkId, uid())
-          rightLink = rightLinks.get(c.linkId)
-        }
-        const right: Clip = {
-          ...clone(c),
-          id: uid(),
-          start: t,
-          duration: c.duration - offset,
-          inPoint: c.inPoint + offset * (c.speed || 1),
-          fadeIn: 0,
-          linkId: rightLink
-        }
-        shiftClipAnims(right, -offset)
+        const right = clipIntersection(p, c, t, c.start + c.duration)!
+        right.id = uid()
+        right.linkId = freshLink(rightLinks, c.linkId)
         c.duration = offset
         c.fadeOut = 0
+        delete c.transitionOut
         f.track.clips.push(right)
         newIds.push(right.id)
       }
@@ -1602,11 +1680,11 @@ export const useEditor = create<EditorState>((set, get) => ({
     const items: ClipboardItem[] = []
     for (const track of s.project.tracks) {
       for (const c of track.clips) {
-        const piece = clipIntersection(c, s.range.start, s.range.end)
+        const piece = clipIntersection(s.project, c, s.range.start, s.range.end)
         if (piece) items.push({ kind: track.kind, trackId: track.id, clip: piece })
       }
     }
-    if (items.length) set({ clipboard: items })
+    set({ clipboard: items })
   },
 
   deleteRange: () => {
@@ -1616,39 +1694,35 @@ export const useEditor = create<EditorState>((set, get) => ({
     s.pushHistory('hDeleteRange')
     set((st) => {
       const p = cloneProject(st.project)
+      const rightLinks = new Map<string, string>()
       for (const tr of p.tracks) {
         if (tr.locked) continue
         const out: Clip[] = []
         for (const c of tr.clips) {
           const end = c.start + c.duration
-          const speed = c.speed || 1
           if (end <= r.start + 1e-6 || c.start >= r.end - 1e-6) {
             out.push(c) // outside
           } else if (c.start >= r.start - 1e-6 && end <= r.end + 1e-6) {
             // fully inside — drop
           } else if (c.start < r.start && end > r.end) {
-            // covers the range — split into two
-            const right: Clip = {
-              ...clone(c),
-              id: uid(),
-              start: r.end,
-              duration: end - r.end,
-              inPoint: c.inPoint + (r.end - c.start) * speed,
-              fadeIn: 0,
-              linkId: undefined
-            }
-            shiftClipAnims(right, -(r.end - c.start))
+            // The two halves of each linked pair stay linked pairwise.
+            const right = clipIntersection(p, c, r.end, end)!
+            right.id = uid()
+            right.linkId = freshLink(rightLinks, c.linkId)
             c.duration = r.start - c.start
             c.fadeOut = 0
+            delete c.transitionOut
             out.push(c, right)
           } else if (c.start < r.start) {
             c.duration = r.start - c.start
+            delete c.transitionOut
             out.push(c)
           } else {
             const cut = r.end - c.start
-            c.inPoint += cut * speed
+            advanceSource(p, c, cut)
             c.duration = end - r.end
             c.start = r.end
+            delete c.transitionIn
             shiftClipAnims(c, -cut)
             out.push(c)
           }
@@ -1662,6 +1736,10 @@ export const useEditor = create<EditorState>((set, get) => ({
   pasteAtPlayhead: () => {
     const s = get()
     if (!s.clipboard.length) return
+    // A media item can also disappear within the same document via Undo
+    // or removal from the bin. Never paste only one half of a linked pair.
+    const available = new Set(s.project.assets.map((a) => a.id))
+    if (s.clipboard.some(({ clip }) => clip.assetId && !available.has(clip.assetId))) return
     s.pushHistory('hPaste')
     set((st) => {
       const p = cloneProject(st.project)
@@ -1673,11 +1751,7 @@ export const useEditor = create<EditorState>((set, get) => ({
           p.tracks.find((t) => t.id === item.trackId && !t.locked) ??
           p.tracks.find((t) => t.kind === item.kind && !t.locked)
         if (!track) continue
-        let linkId: string | undefined
-        if (item.clip.linkId) {
-          if (!linkMap.has(item.clip.linkId)) linkMap.set(item.clip.linkId, uid())
-          linkId = linkMap.get(item.clip.linkId)
-        }
+        const linkId = freshLink(linkMap, item.clip.linkId)
         const clip: Clip = {
           ...clone(item.clip),
           id: uid(),
@@ -1710,7 +1784,8 @@ export const useEditor = create<EditorState>((set, get) => ({
   setZoom: (zoom) => set({ zoom: Math.min(MAX_ZOOM, Math.max(4, zoom)) }),
   setExportOpen: (exportOpen) => set({ exportOpen }),
   setRange: (range) =>
-    set({ range: range && range.end - range.start > 0.01 ? range : null })
+    set((s) => ({ range: range && range.end - range.start >=
+      Math.min(0.01, minClipDuration(s.project.fps)) - 1e-6 ? range : null }))
 }))
 
 function makeTrack(p: Project, kind: TrackKind): Track {
@@ -1727,20 +1802,23 @@ function makeTrack(p: Project, kind: TrackKind): Track {
 }
 
 /** The part of a clip inside [from..to], or null if they don't overlap. */
-function clipIntersection(c: Clip, from: number, to: number): Clip | null {
+function clipIntersection(p: Project, c: Clip, from: number, to: number): Clip | null {
   const end = c.start + c.duration
   const a = Math.max(c.start, from)
   const b = Math.min(end, to)
-  if (b - a < 0.01) return null
-  const speed = c.speed || 1
-  const piece: Clip = JSON.parse(JSON.stringify(c))
-  piece.start = a
-  piece.duration = b - a
-  piece.inPoint = c.inPoint + (a - c.start) * speed
+  if (b <= a) return null
+  const piece = clone(c)
   if (a > c.start) {
+    advanceSource(p, piece, a - c.start)
     piece.fadeIn = 0
+    delete piece.transitionIn
     shiftClipAnims(piece, -(a - c.start))
   }
-  if (b < end) piece.fadeOut = 0
+  if (b < end) {
+    piece.fadeOut = 0
+    delete piece.transitionOut
+  }
+  piece.start = a
+  piece.duration = b - a
   return piece
 }

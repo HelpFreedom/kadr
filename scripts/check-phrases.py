@@ -178,6 +178,12 @@ pf6 = K.PhraseFinder(sents, {}, duration, audio=audio, sr=SR)
 p6 = pf6.phrase((a, b), (times[a][0], times[b - 1][1]))
 check('без выровненных слов фраза не разваливается', p6['t1'] > p6['t0'], p6['cut'])
 
+missing = K.PhraseFinder([i // 7 for i in range(21)],
+                         {i: (i, i + 0.7) for i in range(21) if i // 7 != 1}, 21)
+unsafe = missing.phrase((10, 11), (10, 10.7))
+check('без выравнивания среднего предложения замена заблокирована',
+      unsafe['wordFrom'] == unsafe['wordTo'] == -1 and 0 < unsafe['t0'] < unsafe['t1'] < 21, unsafe)
+
 # --- 9. инвариант на всех дефектах подряд ----------------------------------
 bad = []
 for i in range(0, N_SENTS * WORDS_PER_SENT - 1):

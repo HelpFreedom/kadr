@@ -193,10 +193,14 @@ try {
   const x = Math.round(lane.l + 500)
   const tAt = () => ed.ev(`(() => { const r = document.querySelector('.lane.audio').getBoundingClientRect(); return (${x} - r.left) / window.kadrEditor.useEditor.getState().zoom })()`)
   const t0 = await tAt()
+  // Issue a single continuous gesture. Waiting for a compositor round
+  // trip per wheel tick can insert gaps longer than the 150 ms idle timer.
+  const wheels = []
   for (let i = 0; i < 6; i++) {
-    await ed.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y: Math.round(lane.y), deltaX: 0, deltaY: -60 })
+    wheels.push(ed.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y: Math.round(lane.y), deltaX: 0, deltaY: -60 }))
     await sleep(16)
   }
+  await Promise.all(wheels)
   const mid = await ed.ev(`JSON.stringify({ zooming: document.querySelector('.tl-content').classList.contains('zooming'), zoom: ${S}.zoom })`).then(JSON.parse)
   check('during the gesture the picture is stretched and the zoom not yet committed', mid.zooming && mid.zoom === 20, JSON.stringify(mid))
   await sleep(450)
@@ -225,8 +229,14 @@ try {
     const x0 = ph()
     const s = document.querySelectorAll('.zoom-ctl input[type=range]')[1]
     const set = (v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(s, String(v)); s.dispatchEvent(new Event('input', { bubbles: true })) }
-    for (let i = 1; i <= 10; i++) { set(Math.log(20) + i * 0.03); await new Promise((r) => requestAnimationFrame(r)) }
-    s.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+    // Force two intermediate commits. On a slow display, the idle timer
+    // can do this between input events. Rounded scroll offsets used to
+    // compound here, moving the playhead by more than one pixel.
+    for (let i = 1; i <= 10; i++) {
+      set(Math.log(20) + i * 0.03)
+      if (i === 6 || i === 8 || i === 10) s.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+      await new Promise((r) => requestAnimationFrame(r))
+    }
     await new Promise((r) => setTimeout(r, 200))
     return { x0, x1: ph(), zoom: st().zoom, slider: Math.exp(Number(s.value)) }
   })()`)

@@ -12,7 +12,7 @@
 //   * then a FULL render is put on disk and the export repeated: the full
 //     render is taken first (old caches stay valid) and the pixels are the same.
 // Same refuse-over-an-open-project rule as e2e44 (KADR_E2E_FORCE=1).
-import { rmSync, mkdirSync, writeFileSync, readFileSync } from 'fs'
+import { rmSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'fs'
 import { execFileSync } from 'child_process'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
@@ -28,6 +28,7 @@ const PASSTHROUGH = passthroughFrameArgs(execFileSync('ffmpeg', ['-hide_banner',
 
 const PORT = process.env.KADR_CDP_PORT || 9777
 const DIR = '/tmp/kadr-e2e52'
+const renderDir = join(process.env.KADR_USER_DATA || join(process.env.HOME, '.config', 'kadr'), 'fragment-renders')
 
 const targets = () => fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json())
 const page = (await targets()).find((t) => t.type === 'page' && t.title === 'Kadr')
@@ -194,10 +195,9 @@ try {
   // ---- 1. partial renders
   const t0 = Date.now()
   await runExport(`${DIR}/partial.mp4`)
-  const listRenders = () => execFileSync('bash', ['-c', `ls ${process.env.HOME}/.config/kadr/fragment-renders/ | grep '^${fragId}-' || true`]).toString().split('\n').filter(Boolean)
-  const parts = listRenders()
+  const parts = readdirSync(renderDir).filter(name => name.startsWith(fragId + '-') && name.endsWith('.mp4'))
   for (const r of parts) renders.add(r)
-  const frameCount = (name) => Number(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', `${process.env.HOME}/.config/kadr/fragment-renders/${name}`]).toString().trim())
+  const frameCount = (name) => Number(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', join(renderDir, name)]).toString().trim())
   const counts = parts.map((n) => [n, frameCount(n)])
   check('the export rendered two partial files', parts.length === 2 && parts.every((n) => /-r\d+-\d+\.mp4$/.test(n)), parts.join(', '))
   const sum = counts.reduce((s, [, c]) => s + c, 0)
@@ -210,10 +210,10 @@ try {
   // the export decoder on that light file: mp4box used to carry the batch it
   // was collecting across a seek, and a fresh source handed out the frame at
   // 1.0 s for ANY time before it (one wrong frame at a clip's start)
-  const farPath = `${process.env.HOME}/.config/kadr/fragment-renders/${far?.[0]}`
+  const farPath = join(renderDir, far[0])
   const dec = await evalJs(`(async () => {
     const { Mp4FrameSource } = await import('/src/engine/demux.ts')
-    const { asset } = await window.kadr.probeMedia('${farPath}')
+    const { asset } = await window.kadr.probeMedia(${JSON.stringify(farPath)})
     const out = []
     for (const seq of [[0.0083], [0.5083], [1.0083, 0.5083, 0.0083]]) {
       const s = await Mp4FrameSource.open(asset)
@@ -236,8 +236,8 @@ try {
   compare('full render', `${DIR}/full.mp4`)
 } finally {
   if (process.env.KADR_E2E_KEEP) { ed.close(); process.exit() }
-  if (fragId) await ed.ev(`window.kadr.fragmentDelete('${fragId}').then(() => 1, () => 0)`).catch(() => {})
-  for (const r of renders) rmSync(`${process.env.HOME}/.config/kadr/fragment-renders/${r}`, { force: true })
+  if (fragId) await ed.ev(`window.kadrEditor.deleteFragment('${fragId}').then(() => 1, () => 0)`).catch(() => {})
+  for (const r of renders) rmSync(join(renderDir, r), { force: true })
   rmSync(DIR, { recursive: true, force: true })
   await ed.ev(`${S}.setProject({ version: 1, id: window.kadrEditor.uid(), name: 'Untitled', width: 1920, height: 1080, fps: 30, background: '#000000', tracks: [], assets: [], markers: [], texts: [] }, null)`).catch(() => {})
   ed.close()

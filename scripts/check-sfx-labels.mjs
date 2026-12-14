@@ -23,20 +23,17 @@ const check = (name, ok, detail = '') => {
   if (!ok) fails++
 }
 
-function decode(path, sr = 44100) {
-  const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries',
-    'stream=channels:format=duration', '-of', 'json', path]).toString())
-  const ch = info.streams[0].channels
-  const raw = execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-ar', String(sr), '-f', 'f32le', '-'], { maxBuffer: 1 << 30 })
-  const inter = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength >> 2)
-  const frames = Math.min(Math.floor(inter.length / ch), Math.round(Number(info.format.duration) * sr))
-  const mono = new Float32Array(frames)
-  for (let i = 0; i < frames; i++) {
-    let s = 0
-    for (let c = 0; c < ch; c++) s += inter[i * ch + c]
-    mono[i] = s / ch
-  }
-  return mono
+function decode(path) {
+  const info = JSON.parse(execFileSync('ffprobe', F.sfxProbeArgs(path)).toString())
+  const raw = execFileSync('ffmpeg', F.sfxDecodeArgs(path, info), { maxBuffer: 1 << 30 })
+  return F.sfxMono(new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength >> 2), info)
+}
+
+{
+  const probe = { streams: [{ codec_name: 'opus', channels: 2 }], format: { format_name: 'ogg', duration: '1e90' } }
+  check('Opus keeps automatic pre-skip', !F.sfxDecodeArgs('test.ogg', probe).includes('+skip_manual'))
+  const mono = F.sfxMono(Float32Array.of(1, -1, 1, 0, 1), probe)
+  check('duration cannot extend the decoded audio', mono.length === 2 && mono[0] === 0 && mono[1] === 0.5)
 }
 
 // ---- synthetic: the hit of a sound with a lead-in ---------------------------
@@ -72,7 +69,12 @@ const agree = { brightness: 0, hfRisk: 0, envelope: 0, transientSplit: 0 }
 const hiErr = []
 const arErr = []
 for (const f of brag) {
-  const x = F.sfxFeatures(decode(join(sfxRoot, f.path)), 44100)
+  const pcm = decode(join(sfxRoot, f.path))
+  const x = F.sfxFeatures(pcm, F.SFX_SR)
+  if (f.path === 'interface/click_005.ogg') {
+    check('Vorbis click retains all 442 real samples without pre-roll',
+      pcm.length === 442 && x.rms === f.loudness.rms, `${pcm.length} samples, RMS ${x.rms}`)
+  }
   const l = F.labelSfx(x)
   hiErr.push(Math.abs(x.hiRatio - f.spectral.energyRatioHigh))
   arErr.push(Math.abs(x.activeRatio - f.transient.activeRatio))

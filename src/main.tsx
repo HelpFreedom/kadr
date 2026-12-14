@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import App, { openProjectAt } from './App'
+import App from './App'
+import { openProjectAt, saveProject } from './engine/documents'
 import { useEditor, useSettings, usePosePresets, useFxPresets, projectDuration, uid, newClipDefaults, snapPoints } from './state/store'
 import { PRESETS } from './presets'
 import { startExport } from './engine/exporter'
@@ -72,7 +73,7 @@ initCriticUi()
 // every editor operation is reachable from here.
 ;(window as any).kadrEditor = {
   useEditor, useSettings, usePosePresets, useFxPresets, projectDuration, uid, newClipDefaults,
-  PRESETS, startExport, evalAnim, openProject: openProjectAt,
+  PRESETS, startExport, evalAnim, openProject: openProjectAt, saveProject,
   transcribe: transcribeFlow, parseSrt, cuesToSrt, docTimeToProject, segmentsToCues,
   createFragment, ensureFragmentServer, deleteFragment, fragmentNeedsCapture, autoCaptions, captionsTsx, autosaveNow, activity,
   reverseClip, importFiles, snapshotFrame, contactSheet, normalizeClip, syncProjectFragments,

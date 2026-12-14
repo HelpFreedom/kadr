@@ -52,6 +52,21 @@ const box = (() => {
   return { v, f }
 })()
 try {
+  // Without a default scene, a child still belongs to its transformed
+  // parent. Starting traversal from every node would create a second mesh.
+  {
+    const data = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer)
+    const path = join(dir, 'child.gltf')
+    writeFileSync(path, JSON.stringify({
+      asset: { version: '2.0' }, nodes: [{ children: [1], translation: [3, 0, 0] }, { mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      buffers: [{ byteLength: data.length, uri: 'data:application/octet-stream;base64,' + data.toString('base64') }],
+      bufferViews: [{ buffer: 0, byteLength: data.length }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }]
+    }))
+    const { parts } = await M.readModel(path)
+    check('glTF without scenes visits each child once', parts.length === 1 && parts[0].positions[0] === 3000)
+  }
   // ---- STL, binary and ASCII --------------------------------------------------
   {
     const bin = Buffer.alloc(84 + box.f.length * 50)

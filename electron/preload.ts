@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
-import { rm, accessSync, constants as fsConstants } from 'fs'
+import { rm, accessSync, openSync, closeSync, constants as fsConstants } from 'fs'
 import { tmpdir } from 'os'
 import type { KadrApi, ExportProgress, CriticView } from '@shared/types'
 import { rawEncodeArgs } from '@shared/rawEncode'
@@ -34,13 +34,28 @@ const api: KadrApi = {
     const out = exportTempPath(outputPath, 'raw', tmpdir(), (dir) => {
       try { accessSync(dir, fsConstants.W_OK); return true } catch { return false }
     })
+    // The timestamp in a temporary name is not a guarantee of ownership.
+    // Reserve it before allowing ffmpeg -y or the cancel path to touch it.
+    closeSync(openSync(out, 'wx'))
+    let child: ChildProcess
+    try {
+      child = spawn(process.env.KADR_FFMPEG || 'ffmpeg', rawEncodeArgs({ ...o, out }), {
+        stdio: ['pipe', 'ignore', 'pipe']
+      })
+    } catch (err) {
+      rm(out, { force: true }, () => {})
+      throw err
+    }
     rawEncOut = out
-    const child = spawn(process.env.KADR_FFMPEG || 'ffmpeg', rawEncodeArgs({ ...o, out }), {
-      stdio: ['pipe', 'ignore', 'pipe']
-    })
     rawEnc = child
     rawEncErr = ''
-    child.stderr!.on('data', (c) => { rawEncErr += c })
+    // A cancelled encoder can still send data and close after the next
+    // export has started. Its callbacks must never clear the new child.
+    let message = ''
+    child.stderr!.on('data', (c) => {
+      message = (message + c).slice(-1600)
+      if (rawEnc === child) rawEncErr = message
+    })
     // a killed or crashed ffmpeg breaks its stdin (EPIPE). That failure
     // reaches the export already — through the write callback and the exit
     // code — but a stream with no 'error' listener ALSO throws it as an
@@ -48,15 +63,20 @@ const api: KadrApi = {
     child.stdin!.on('error', () => { /* reported by rawEncodeFrame / rawEncExit */ })
     rawEncExit = new Promise<void>((resolve, reject) => {
       child.on('close', (code) => {
-        rawEnc = null
+        if (rawEnc === child) rawEnc = null
         if (code === 0) resolve()
-        else reject(new Error(`raw encoder exited ${code}: ${rawEncErr.slice(0, 800)}`))
+        else reject(new Error(`raw encoder exited ${code}: ${message.slice(-800)}`))
       })
     })
     rawEncExit.catch(() => { /* surfaced via frame/end */ })
     return new Promise((resolve, reject) => {
-      child.once('spawn', () => resolve(out))
-      child.once('error', (e) => { rawEnc = null; reject(e) })
+      let spawned = false
+      child.once('spawn', () => { spawned = true; resolve(out) })
+      child.once('error', (e) => {
+        if (rawEnc === child) rawEnc = null
+        if (!spawned) rm(out, { force: true }, () => {})
+        reject(e)
+      })
     })
   },
   // with contextIsolation off the view arrives BY REFERENCE — zero copies;
@@ -81,8 +101,9 @@ const api: KadrApi = {
     }),
   rawEncodeEnd: async () => {
     rawEnc?.stdin?.end()
-    await rawEncExit
-    rawEncExit = null
+    const exit = rawEncExit
+    await exit
+    if (rawEncExit === exit) rawEncExit = null
   },
   rawEncodeKill: () => killRawEncoder(),
   // A cancelled or failed export used to leave its partial video in the temp
@@ -120,6 +141,14 @@ const api: KadrApi = {
   saveProjectDialog: (name) => ipcRenderer.invoke('project:save-dialog', name),
   openProjectDialog: () => ipcRenderer.invoke('project:open-dialog'),
   readProject: (path) => ipcRenderer.invoke('project:read', path),
+  onBlockedUnload: cb => {
+    const handler = (_e: Electron.IpcRendererEvent, closing: boolean) => cb(closing)
+    ipcRenderer.on('project:blocked', handler)
+    return () => ipcRenderer.removeListener('project:blocked', handler)
+  },
+  closeEditor: () => ipcRenderer.send('project:close'),
+  confirmProject: (name, ru) => ipcRenderer.invoke('project:confirm', name, ru),
+  writeTranscriptPair: (base, srt, txt) => ipcRenderer.invoke('file:write-transcript', base, srt, txt),
   writeProject: (path, project) => ipcRenderer.invoke('project:write', path, project),
   autosaveProject: (project, mainPath) => ipcRenderer.invoke('project:autosave', project, mainPath),
 
@@ -171,7 +200,8 @@ const api: KadrApi = {
   fragmentServer: () => ipcRenderer.invoke('fragment:server'),
   fragmentCreate: (spec, projectDir) => ipcRenderer.invoke('fragment:create', spec, projectDir),
   fragmentDelete: (id) => ipcRenderer.invoke('fragment:delete', id),
-  fragmentRelocate: (projectDir, ids) => ipcRenderer.invoke('fragment:relocate', projectDir, ids),
+  fragmentRelocate: (projectDir, ids, source) => ipcRenderer.invoke('fragment:relocate', projectDir, ids, source),
+  fragmentAudioHash: (id, checkUsage) => ipcRenderer.invoke('fragment:audio-hash', id, checkUsage),
   fragmentWriteFile: (id, name, content) => ipcRenderer.invoke('fragment:write-file', id, name, content),
   fragmentParamsWrite: (id, patch) => ipcRenderer.invoke('fragment:params-write', id, patch),
   fragmentCaptureStart: (id, url, w, h, fps) =>
@@ -208,6 +238,7 @@ const api: KadrApi = {
     return () => ipcRenderer.removeListener('fragment:progress', handler)
   },
 
+  ttsReleasePhrases: paths => ipcRenderer.invoke('tts:release-phrases', paths),
   ttsSpeakPhrase: (req) => ipcRenderer.invoke('tts:speak-phrase', req),
   voiceSplice: (req) => ipcRenderer.invoke('voice:splice', req),
   voiceSilenceAt: (path, at) => ipcRenderer.invoke('voice:silence-at', path, at),

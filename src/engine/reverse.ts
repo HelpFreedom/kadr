@@ -5,6 +5,8 @@
 // the original without re-encoding. Preview and export treat the result as
 // ordinary media — effects, transitions and the audio mix all apply.
 import { create } from 'zustand'
+import { sourceTimeAt } from '@shared/clipTime'
+import { logWarn } from './log'
 import { useEditor, uid, findClip } from '@/state/store'
 import type { Clip, MediaAsset, Project } from '@shared/types'
 
@@ -28,7 +30,7 @@ function groupOf(project: Project, clip: Clip): Clip[] {
   return out.length ? out : [clip]
 }
 
-/** source seconds actually consumed by the clip (first loop iteration) */
+/** Source seconds consumed, including repetitions. */
 const playedSpan = (c: Clip) => c.duration * (c.speed || 1)
 
 export async function reverseClip(clipId: string): Promise<void> {
@@ -39,6 +41,7 @@ export async function reverseClip(clipId: string): Promise<void> {
   const asset = st.project.assets.find((a) => a.id === clip.assetId)
   if (!asset || asset.kind === 'image' || !asset.duration) return
   const group = groupOf(st.project, clip)
+  if (group.some((c) => findClip(st.project, c.id)?.track.locked)) return
 
   // already reversed → retarget back to the original (lossless, instant)
   if (asset.reverseOf) {
@@ -47,8 +50,13 @@ export async function reverseClip(clipId: string): Promise<void> {
       const { start, duration } = asset.reverseOf
       st.pushHistory('hReverse')
       for (const c of group) {
-        const inPoint = Math.max(0, start + duration - (c.inPoint + playedSpan(c)))
-        useEditor.getState().updateClip(c.id, { assetId: orig.id, inPoint })
+        const looped = c.loopStart !== undefined || c.inPoint + playedSpan(c) > duration + 1e-9
+        const inPoint = looped
+          ? sourceTimeAt({ inPoint: start, speed: 1 }, start + duration, -(c.inPoint + playedSpan(c)))
+          : Math.max(start, start + duration - (c.inPoint + playedSpan(c)))
+        useEditor.getState().updateClip(c.id, {
+          assetId: orig.id, inPoint, loopStart: looped && inPoint > start ? start : undefined
+        })
       }
       return
     }
@@ -59,8 +67,8 @@ export async function reverseClip(clipId: string): Promise<void> {
   let s = Infinity
   let e = 0
   for (const c of group) {
-    s = Math.min(s, c.inPoint)
-    e = Math.max(e, c.inPoint + playedSpan(c))
+    s = Math.min(s, c.loopStart ?? c.inPoint)
+    e = Math.max(e, c.loopStart !== undefined ? asset.duration : c.inPoint + playedSpan(c))
   }
   s = Math.max(0, s)
   e = Math.min(asset.duration, e)
@@ -81,22 +89,38 @@ export async function reverseClip(clipId: string): Promise<void> {
       hasAudio: asset.hasAudio,
       width: asset.width,
       height: asset.height,
-      fps: asset.fps
+      fps: asset.fps, hasAlpha: asset.hasAlpha, codec: asset.codec
     })
     const { asset: probed } = await window.kadr.probeMedia(path)
+    if (asset.hasAlpha && !probed.hasAlpha) throw new Error('Реверс не сохранил прозрачность видео')
     const rev: MediaAsset = {
       id: uid(),
       ...probed,
+      duration: dur, // container audio padding must not change the loop period
       name: `${asset.name} ⏪`,
       reverseOf: { assetId: asset.id, start: s, duration: dur }
     }
     const cur = useEditor.getState()
-    if (!findClip(cur.project, clipId)) return // clip vanished while rendering
+    const source = cur.project.assets.find((a) => a.id === asset.id)
+    if (cur.projectSession !== st.projectSession || source?.path !== asset.path ||
+        source.duration !== asset.duration || group.some((c) => {
+      const f = findClip(cur.project, c.id)
+      return !f || f.track.locked || f.clip.assetId !== asset.id || f.clip.linkId !== c.linkId ||
+        f.clip.inPoint !== c.inPoint || f.clip.loopStart !== c.loopStart ||
+        f.clip.duration !== c.duration || f.clip.speed !== c.speed
+    })) {
+      logWarn('реверс', 'Проект или границы клипа изменились во время реверса. Результат не применён.')
+      return
+    }
     cur.pushHistory('hReverse')
     cur.addAsset(rev)
     for (const c of group) {
-      const inPoint = Math.max(0, s + dur - (c.inPoint + playedSpan(c)))
-      useEditor.getState().updateClip(c.id, { assetId: rev.id, inPoint })
+      // A partial last lap must play FIRST when reversed.
+      const looped = c.loopStart !== undefined || c.inPoint + playedSpan(c) > e + 1e-9
+      const inPoint = looped
+        ? sourceTimeAt({ inPoint: 0, speed: 1 }, dur, s - c.inPoint - playedSpan(c))
+        : Math.max(0, e - (c.inPoint + playedSpan(c)))
+      useEditor.getState().updateClip(c.id, { assetId: rev.id, inPoint, loopStart: looped ? 0 : undefined })
     }
   } finally {
     offProgress()

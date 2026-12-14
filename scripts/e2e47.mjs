@@ -190,7 +190,7 @@ try {
     JSON.stringify(tC.errors.slice(0, 3)))
   A.close(); B.close()
 } finally {
-  for (const f of made) await ed.ev(`window.kadr.fragmentDelete('${f}').then(() => 1, () => 0)`).catch(() => {})
+  for (const f of made) await ed.ev(`window.kadrEditor.deleteFragment('${f}').then(() => 1, () => 0)`).catch(() => {})
   for (const r of renders) rmSync(r, { force: true })
   rmSync(DIR, { recursive: true, force: true })
   ed.close()

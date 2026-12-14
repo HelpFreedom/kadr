@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Anim, Transform3D } from '@shared/types'
 import { useEditor, projectDuration } from '@/state/store'
-import { KF_EPS, applyValue, evalAnim, resetValue, snap1, useContentWidth, windowDrag } from './animUtils'
+import { KF_EPS, applyValue, evalAnim, keyTimes, resetValue, snap1, useContentWidth, windowDrag } from './animUtils'
 import { useT, type TKey } from '@/i18n'
 import { Icon } from './icons'
 
@@ -147,15 +147,7 @@ export function TrackMotionEditor({ width }: { width: number }) {
     writeMotion(patch)
   }
 
-  const kfTimes = (() => {
-    const times: number[] = []
-    for (const p of M_PARAMS) {
-      for (const kf of motion[p.key].keyframes ?? []) {
-        if (!times.some((x) => Math.abs(x - kf.time) < KF_EPS)) times.push(kf.time)
-      }
-    }
-    return times.sort((a, b) => a - b)
-  })()
+  const kfTimes = keyTimes(M_PARAMS.map((p) => motion[p.key]))
 
   const removeKfsAt = (time: number) => {
     push('hKeyframe')
@@ -463,16 +455,17 @@ export function TrackMotionEditor({ width }: { width: number }) {
                     windowDrag(
                       e,
                       (_dx, _dy, ev) => {
-                        if (!pushed) {
-                          push('hKeyframe')
-                          pushed = true
-                        }
                         let nt = Math.max(0, timeAt(ev.clientX, lane))
                         const snapPx = (6 / lane.getBoundingClientRect().width) * span
                         for (const sN of [rel, 0, duration]) {
                           if (Math.abs(nt - sN) < snapPx) nt = sN
                         }
-                        if (Math.abs(nt - cur0) > 1e-6) {
+                        if (Math.abs(nt - cur0) >= KF_EPS) {
+                          if (kfTimes.some((t) => Math.abs(t - tt) >= KF_EPS && Math.abs(t - nt) < KF_EPS)) return
+                          if (!pushed) {
+                            push('hKeyframe')
+                            pushed = true
+                          }
                           retimeKfs(cur0, nt)
                           cur0 = nt
                         }

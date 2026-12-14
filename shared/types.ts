@@ -155,6 +155,9 @@ export interface Clip {
   duration: number
   /** offset into the source media */
   inPoint: number
+  /** Lower bound of the recurring source interval after a cut inside a
+   *  loop. Without it the first frame (inPoint) also starts each repeat. */
+  loopStart?: number
   /** playback rate, 1 = normal; duration beyond source/speed loops the media */
   speed: number
   /** fade in/out lengths in timeline seconds (video opacity + audio gain) */
@@ -655,7 +658,8 @@ export interface RawDefect {
 /** Re-synthesis of ONE phrase, for splicing back into a voice-over. */
 export interface PhraseSynthRequest {
   text: string
-  outPath: string
+  /** Without an explicit target, the caller releases this temporary take after splicing. */
+  outPath?: string
   params: TtsParams
   /** the speed-up of the FILE being patched — never the current setting, or the
       tempo jumps mid-sentence */
@@ -770,6 +774,10 @@ export interface VoiceVerdictsRequest {
  * поэтому остаётся всегда.
  */
 export interface VoiceVersionsRequest {
+  /** Additional references from saved projects and the undo/redo stacks. */
+  projects?: string[]
+  protect?: string[]
+  only?: string[]
   /** пути ВСЕХ ассетов проекта — что угодно из них удалено не будет */
   keep: string[]
   /** false (по умолчанию) — только посчитать; true — удалить */
@@ -931,6 +939,8 @@ export interface ExportJob {
   projectName: string
   preset: ExportPreset
   outputPath: string
+  /** Sources that must never be replaced by the finished export. */
+  sourcePaths?: string[]
   width: number
   height: number
   fps: number
@@ -954,9 +964,12 @@ export interface AudioSegment {
   start: number
   gain: number
   speed: number
-  /** local fade windows in timeline seconds */
+  /** Fade windows on the original clip in timeline seconds. */
   fadeIn: number
   fadeOut: number
+  /** Preserve the fade phase across range cuts and loop boundaries. */
+  clipOffset?: number
+  clipDuration?: number
   /** a KEYFRAMED clip gain (× track gain) as a piecewise-linear curve over the
    *  segment's own timeline seconds (0 = its start); absent for a plain gain,
    *  which `gain` carries alone (src/engine/anim.ts gainCurve) */
@@ -1001,8 +1014,8 @@ export interface StorageGroup {
   attributed: boolean
   files: number
   bytes: number
-  /** files no known project claims — the safe thing to delete */
-  stale: { files: number; bytes: number }
+  /** files no known project claims; an unknown project can still need them */
+  stale: { files: number; bytes: number; names?: string[] }
   /** id = the project's path ('#open' when unsaved); name is only a label,
    *  and several projects are routinely called the same thing */
   byProject: { id: string; name: string; files: number; bytes: number }[]
@@ -1131,6 +1144,10 @@ export interface KadrApi {
   saveProjectDialog(currentName: string): Promise<string | null>
   openProjectDialog(): Promise<string | null>
   readProject(path: string): Promise<Project>
+  onBlockedUnload(callback: (closing: boolean) => void): () => void
+  closeEditor(): void
+  confirmProject(name: string, ru: boolean): Promise<'save' | 'discard' | 'cancel'>
+  writeTranscriptPair(base: string, srt: string, txt: string): Promise<{ srtPath: string; txtPath: string }>
   writeProject(path: string, project: Project): Promise<void>
   /** write <name>.autosave.kadr next to the project (atomic); returns path */
   autosaveProject(project: Project, mainPath: string | null): Promise<string>
@@ -1146,7 +1163,7 @@ export interface KadrApi {
     path: string,
     start: number,
     duration: number,
-    info: { kind: AssetKind; hasAudio: boolean; width: number; height: number; fps: number }
+    info: { kind: AssetKind; hasAudio: boolean; width: number; height: number; fps: number; hasAlpha?: boolean; codec?: string }
   ): Promise<string>
   onReverseProgress(
     cb: (p: { path: string; start: number; duration: number; progress: number }) => void
@@ -1233,7 +1250,8 @@ export interface KadrApi {
   fragmentDelete(id: string): Promise<void>
   /** Move loose workspace fragments into the project folder / restore
       missing workspace symlinks; returns ids that changed. */
-  fragmentRelocate(projectDir: string, ids: string[]): Promise<string[]>
+  fragmentRelocate(projectDir: string, ids: string[], sourceProjectDir?: string): Promise<string[]>
+  fragmentAudioHash(id: string, checkUsage?: boolean): Promise<string | null>
   /** pixel capture for fragments that need GL features in the preview */
   fragmentCaptureStart(id: string, url: string, w: number, h: number, fps: number): Promise<void>
   fragmentCaptureStop(id: string): Promise<void>
@@ -1291,6 +1309,7 @@ export interface KadrApi {
 
   /** Re-synthesise one phrase and splice it back into a voice-over. */
   ttsSpeakPhrase(req: PhraseSynthRequest): Promise<PhraseSynthResult>
+  ttsReleasePhrases(paths: string[]): Promise<void>
   voiceSplice(req: SpliceRequest): Promise<SpliceResult>
   /** the silence run containing this second, for matching a patch's edges */
   voiceSilenceAt(path: string, at: number): Promise<{ from: number; to: number }>

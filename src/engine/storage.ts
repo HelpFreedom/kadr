@@ -6,7 +6,7 @@ import { useEditor } from '@/state/store'
 import { logWarn } from './log'
 
 const STORE = 'recent-projects'
-const CAP = 20
+const CAP = 200
 
 interface Recent { path: string; at: number }
 
@@ -54,13 +54,21 @@ export async function forgetProject(path: string): Promise<void> {
 /** The open project, whether or not it has ever been saved. */
 export function openProjectInfo(): StorageProject {
   const s = useEditor.getState()
-  const p = s.project
+  const assets = new Set<string>(), fragmentIds = new Set<string>(), runDirs = new Set<string>()
+  for (const { project } of [s, ...s.past, ...s.future]) {
+    for (const a of project.assets) if (a.path) assets.add(a.path)
+    for (const t of project.texts ?? []) if (t.path) assets.add(t.path)
+    for (const t of project.tracks) {
+      for (const c of t.clips) if (c.fragmentId) fragmentIds.add(c.fragmentId)
+    }
+    for (const r of project.voiceRuns ?? []) {
+      if (r.runDir) runDirs.add(r.runDir)
+      if (r.scriptPath) assets.add(r.scriptPath)
+    }
+  }
   return {
-    name: p.name || 'Untitled',
-    path: s.projectPath,
-    assets: p.assets.map((a) => a.path).filter((x): x is string => !!x),
-    fragmentIds: p.tracks.flatMap((t) => t.clips.map((c) => c.fragmentId).filter(Boolean) as string[]),
-    runDirs: (p.voiceRuns ?? []).map((r) => r.runDir).filter((x): x is string => !!x)
+    name: s.project.name || 'Untitled', path: s.projectPath,
+    assets: [...assets], fragmentIds: [...fragmentIds], runDirs: [...runDirs]
   }
 }
 

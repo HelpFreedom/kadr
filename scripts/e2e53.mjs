@@ -16,18 +16,19 @@
 // the user's next message. The report and its sheets land in kadr-reviews/,
 // and the «Проверка» dialog lists the findings with a click to each.
 //
-// Launch the app with `npx electron-vite dev -- --remote-debugging-port=9777`.
+// Launch the app with `npm run dev -- --remoteDebuggingPort 9777`.
 // Replaces the open project, so it refuses over one with clips unless
 // KADR_E2E_FORCE=1. Restores claude-env.json (user data — see CLAUDE.md).
 import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, chmodSync } from 'fs'
 import { execFileSync } from 'child_process'
+import { join } from 'node:path'
 import WebSocket from 'ws'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const PORT = process.env.KADR_CDP_PORT || 9777
 const DIR = '/tmp/kadr-e2e53'
-const ENV_FILE = `${process.env.HOME}/.config/kadr/claude-env.json`
+const ENV_FILE = join(process.env.KADR_USER_DATA || join(process.env.HOME, '.config', 'kadr'), 'claude-env.json')
 
 const targets = () => fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json())
 async function pageWs() {
@@ -266,6 +267,7 @@ try {
   check('… a click on the defect puts the playhead there', Math.abs(ui.playhead - 2) < 1e-6, String(ui.playhead))
 
   // ---------------------------------------------------------------- the limit outlives the page
+  if (!await evalJs('window.kadrEditor.saveProject()')) throw new Error('Could not save test project before reload')
   await ed.ev('location.reload()')
   ed.close()
   await sleep(3000)
@@ -289,7 +291,7 @@ try {
   await evalJs('window.kadr.claudeClose()').catch(() => {})
   if (envBackup !== null) writeFileSync(ENV_FILE, envBackup)
   else rmSync(ENV_FILE, { force: true })
-  if (fragId) await ed.ev(`window.kadr.fragmentDelete('${fragId}').then(() => 1, () => 0)`).catch(() => {})
+  if (fragId) await ed.ev(`window.kadrEditor.deleteFragment('${fragId}').then(() => 1, () => 0)`).catch(() => {})
   rmSync(DIR, { recursive: true, force: true })
   await ed.ev(`${S}.setProject({ version: 1, id: window.kadrEditor.uid(), name: 'Untitled', width: 1920, height: 1080, fps: 30, background: '#000000', tracks: [], assets: [], markers: [], texts: [] }, null)`).catch(() => {})
   ed.close()

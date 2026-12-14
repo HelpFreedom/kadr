@@ -27,6 +27,51 @@ const HOP = 256
  */
 export const SFX_ANALYSIS_VERSION = 2
 
+// The library, the bundled catalogue and the reference test must all feed
+// exactly the same PCM to the analyser. One probe and one decode per file.
+export const SFX_SR = 44100
+
+interface SoundProbe {
+  program_version?: { version?: string }
+  streams?: { channels?: number; codec_name?: string }[]
+  format?: { format_name?: string; duration?: string }
+}
+
+export function sfxProbeArgs(path: string): string[] {
+  return ['-v', 'error', '-select_streams', 'a:0', '-show_entries',
+    'stream=channels,codec_name:format=format_name,duration:program_version=version', '-of', 'json', path]
+}
+
+export function sfxDecodeArgs(path: string, probe: SoundProbe): string[] {
+  const duration = Number(probe.format?.duration)
+  const version = /^n?(\d+)\./i.exec(probe.program_version?.version ?? '')
+  // FFmpeg 9 can discard the Vorbis pre-roll twice, dropping 128 real
+  // samples at the end (442 → 314 for click_005.ogg). Keep the raw blocks,
+  // then trim both negative PTS and tail padding before resampling. Leave
+  // automatic gapless decoding in place for MP3, Opus, and other codecs.
+  const trimVorbis = (!version || Number(version[1]) >= 9) &&
+    probe.format?.format_name === 'ogg' && probe.streams?.[0]?.codec_name === 'vorbis' &&
+    duration > 0 && Number.isSafeInteger(Math.round(duration * SFX_SR))
+  return ['-v', 'error', ...(trimVorbis ? ['-flags2', '+skip_manual'] : []),
+    '-i', path, '-map', '0:a:0', ...(trimVorbis ? ['-af', `atrim=start=0:end=${duration.toFixed(6)}`] : []),
+    '-ar', String(SFX_SR), '-f', 'f32le', '-']
+}
+
+export function sfxMono(inter: Float32Array, probe: SoundProbe): Float32Array {
+  const channels = Number(probe.streams?.[0]?.channels)
+  const ch = Number.isSafeInteger(channels) && channels > 0 ? channels : 1
+  const duration = Number(probe.format?.duration)
+  let frames = Math.floor(inter.length / ch)
+  if (duration > 0) frames = Math.min(frames, Math.round(duration * SFX_SR))
+  const mono = new Float32Array(frames)
+  for (let i = 0; i < frames; i++) {
+    let sum = 0
+    for (let c = 0; c < ch; c++) sum += inter[i * ch + c]
+    mono[i] = sum / ch
+  }
+  return mono
+}
+
 export interface SfxFeatures {
   duration: number
   peak: number

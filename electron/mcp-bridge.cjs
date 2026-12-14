@@ -55,6 +55,7 @@ function post(path, payload) {
         } },
       (res) => {
         let data = ''
+        res.setEncoding('utf8')
         res.on('data', (c) => { data += c })
         res.on('end', () => {
           if (res.statusCode === 403) {
@@ -82,11 +83,12 @@ function post(path, payload) {
 // culprit; kadr_state strips those, this guard covers kadr_eval and the rest.
 const MAX_TEXT = 4_000_000
 const asText = (v) => {
-  let text = JSON.stringify(v, null, 1)
-  if (text.length > MAX_TEXT) {
-    text = text.slice(0, MAX_TEXT) +
-      '\n…[result truncated at 4 MB — return selected fields instead of whole ' +
-      'objects; asset waveform/thumbnail blobs are the usual culprits]'
+  const text = JSON.stringify(v ?? null)
+  if (Buffer.byteLength(text, 'utf8') > MAX_TEXT) {
+    // Never hand a consumer the prefix of a JSON document as a successful response.
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify({
+      error: 'Result exceeds 4 MB. Request a smaller page or selected fields.', truncated: true
+    }) }] }
   }
   return { content: [{ type: 'text', text }] }
 }
@@ -114,58 +116,111 @@ if (codex) {
   })
 }
 
+// Sent as code to the live renderer. Do filtering and compression there so
+// neither the Electron bridge nor the model receives a full project dump.
+function statePage(ed, opts) {
+  const s = ed.useEditor.getState()
+  const p = s.project
+  const { offset = 0, limit = 200, trackId, start, end, clipIds } = opts
+  const wanted = clipIds && new Set(clipIds)
+  const tracks = []
+  const visible = []
+  let total = 0
+  for (const track of p.tracks) {
+    if (trackId != null && track.id !== trackId) continue
+    const clips = []
+    for (const clip of track.clips) {
+      if (wanted && !wanted.has(clip.id)) continue
+      if (start != null && clip.start + clip.duration <= start) continue
+      if (end != null && clip.start >= end) continue
+      const idx = total++
+      if (idx < offset || idx >= offset + limit) continue
+      const copy = { ...clip }
+      visible.push(copy)
+      clips.push(copy)
+    }
+    tracks.push({ ...track, clips })
+  }
+
+  // A default can be factored out only if ALL clips have this field.
+  // Preserve absent optional values and every non-standard value verbatim.
+  const clipDefaults = {}
+  if (opts.mode !== 'full' && visible.length > 1) {
+    for (const [key, value] of Object.entries(ed.newClipDefaults())) {
+      const expected = JSON.stringify(value)
+      if (visible.some(c => c[key] === undefined)) continue
+      const matches = visible.filter(c => JSON.stringify(c[key]) === expected)
+      if (matches.length < 2) continue
+      clipDefaults[key] = value
+      for (const clip of matches) delete clip[key]
+    }
+  }
+  const totals = { clips: total }
+  const page = (key, list) => {
+    totals[key] = list.length
+    return list.slice(offset, offset + limit)
+  }
+  const assets = page('assets', p.assets).map(a => {
+    const { waveform, thumbnail, thumbnailEnd, ...rest } = a
+    return { ...rest, hasWaveform: !!waveform, hasThumbnail: !!thumbnail }
+  })
+  const project = { ...p, assets, tracks }
+  for (const key of ['markers', 'texts', 'voiceRuns', 'defects']) {
+    if (Array.isArray(p[key])) project[key] = page(key, p[key])
+  }
+  const selection = page('selection', s.selection)
+  const voiceDefects = page('voiceDefects', ed.placeDefects(p)).map(pl => ({
+    id: pl.defect.id, runId: pl.defect.runId, clipId: pl.clipId,
+    origin: pl.defect.origin, class: pl.defect.cls, tier: pl.defect.tier,
+    confidence: pl.defect.confidence, state: pl.defect.state,
+    words: pl.defect.words, src: pl.defect.src,
+    phrase: [pl.defect.phrase.t0, pl.defect.phrase.t1],
+    timeline: [pl.src.start, pl.src.end],
+    phraseTimeline: pl.phrase ? [pl.phrase.start, pl.phrase.end] : null,
+    text: (pl.defect.phrase.text || '').slice(0, 160)
+  }))
+  const nextOffset = offset + limit < Math.max(...Object.values(totals)) ? offset + limit : null
+  return {
+    project, projectPath: s.projectPath, selection, playhead: s.playhead,
+    ...(Object.keys(clipDefaults).length && { clipDefaults }),
+    page: { offset, limit, totals, nextOffset, partial: offset > 0 || nextOffset !== null,
+      filtered: !!(wanted || trackId != null || start != null || end != null) },
+    exportPresets: ed.PRESETS.map(p => ({
+      id: p.id, name: p.name, container: p.container, audioOnly: !!p.audioOnly
+    })),
+    voiceDefects
+  }
+}
+
 server.registerTool('kadr_state', {
   description:
-    'Read the LIVE state of the Kadr project currently open in the editor: full project ' +
-    '(tracks→clips, assets with absolute media file paths, fps, size), projectPath, selection, ' +
-    'playhead, and available export presets. All times are in seconds. tracks[0] is the topmost ' +
-    'video track (drawn last). Clip: {id, kind: media|text, assetId, start, duration, inPoint, ' +
-    'speed, gain, muted, transform, mask?, maskShapes?, effects[], transitionIn/Out?, fadeIn/Out?}. ' +
-    'project.markers are the user\'s free-floating timeline markers ({id, time, label}) — use ' +
-    'them as anchors the user set for you (\u00abfrom marker 2 to marker 3\u00bb). Markers with ' +
-    'kind:"beat" are DETECTED MUSICAL BEATS ({time, strength 0..1, strong}) laid down by kadr_beats — ' +
-    'cut and time animations on them; they are snap targets, not the user\'s anchors. ' +
-    'project.texts lists transcript/subtitle documents (TextDoc {id, name, path, format: srt|txt, ' +
-    'assetId?, offset?}) — path is a real file you can Read/Edit; see kadr_transcribe to create them. ' +
-    'project.voiceRuns are ElevenLabs voice-overs ({id, assetId, scriptPath, scriptHash, tempo, runDir?}) ' +
-    'and project.defects their suspected defects. THESE ARE NOT MARKERS AND NOT THE RANGE: a defect ' +
-    'belongs to one audio clip, its src/phrase times are SOURCE seconds of that clip\'s asset, and ' +
-    'only the USER turns proposed into confirmed/rejected. voiceDefects[] in this result is the same ' +
-    'list with timeline seconds already worked out — seek with those, never compute them yourself ' +
-    '(clip speed and inPoint are in it). ' +
-    'Asset waveform/thumbnail blobs are omitted (hasWaveform/hasThumbnail flags remain).',
-  inputSchema: {}
-}, async () => {
+    'Live Kadr project in seconds, projectPath, playhead, selection, exportPresets. ' +
+    'Default compact mode is lossless: restore each clip as {...clipDefaults, ...clip} on its page. ' +
+    'Each page slices clips in track order and other lists independently. Follow page.nextOffset ' +
+    'until null for all results. Check page.totals. Filters apply only to tracks/clips. ' +
+    'Tracks[0] is topmost. Assets have absolute paths and hasWaveform/hasThumbnail instead of blobs. ' +
+    'Texts are SRT/TXT files. Markers without kind are user anchors, beat/section/pause are music. ' +
+    'voiceDefects maps source times to timeline seconds. Only the user confirms or rejects defects.',
+  inputSchema: {
+    mode: z.enum(['compact', 'full']).optional().describe('full retains all per-clip fields'),
+    trackId: z.string().optional(),
+    clipIds: z.array(z.string()).optional(),
+    start: z.number().min(0).optional(),
+    end: z.number().positive().optional(),
+    offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(1000).optional().describe('default 200 per list')
+  }
+}, async (opts = {}) => {
   try {
-    return asText(await editorEval(`
-      const s = window.kadrEditor.useEditor.getState()
-      // strip multi-MB base64 blobs: a >16 MB tool result makes claude drop
-      // the whole MCP connection ("stdout overflow")
-      const assets = s.project.assets.map(a => {
-        const { waveform, thumbnail, thumbnailEnd, ...rest } = a
-        return { ...rest, hasWaveform: !!waveform, hasThumbnail: !!thumbnail }
-      })
-      return {
-        project: { ...s.project, assets },
-        projectPath: s.projectPath,
-        selection: s.selection,
-        playhead: s.playhead,
-        exportPresets: window.kadrEditor.PRESETS.map(p => ({
-          id: p.id, name: p.name, container: p.container, audioOnly: !!p.audioOnly
-        })),
-        // source seconds mapped to the timeline here, once: doing it in the
-        // model means getting speed/inPoint wrong sooner or later
-        voiceDefects: window.kadrEditor.placeDefects(s.project).map(pl => ({
-          id: pl.defect.id, runId: pl.defect.runId, clipId: pl.clipId,
-          origin: pl.defect.origin, class: pl.defect.cls, tier: pl.defect.tier,
-          confidence: pl.defect.confidence, state: pl.defect.state,
-          words: pl.defect.words, src: pl.defect.src,
-          phrase: [pl.defect.phrase.t0, pl.defect.phrase.t1],
-          timeline: [pl.src.start, pl.src.end],
-          phraseTimeline: pl.phrase ? [pl.phrase.start, pl.phrase.end] : null,
-          text: (pl.defect.phrase.text || '').slice(0, 160)
-        }))
-      }`))
+    if (opts.start != null && opts.end != null && opts.end <= opts.start) throw new Error('empty time range')
+    let limit = opts.limit ?? 200
+    for (;;) {
+      const out = asText(await editorEval(
+        `return (${statePage.toString()})(window.kadrEditor, ${JSON.stringify({ ...opts, limit })})`
+      ))
+      if (!out.isError || limit === 1) return out
+      limit = Math.max(1, Math.floor(limit / 2))
+    }
   } catch (e) { return asError(e) }
 })
 
@@ -181,9 +236,10 @@ server.registerTool('kadr_eval', {
     '(back-to-back, audio → audio track), removeAssets([assetIds]) (drops the bin entries AND every ' +
     'clip using them, one undo), setClipDuration(clipId, sec), setClipSpeed(clipId, speed, duration) ' +
     '(speed 0.02–100), addAsset(asset), ' +
-    'addTrack(kind), select([ids]), setPlayhead(sec), setProject(project), splitAtPlayhead(), ' +
+    'addTrack(kind), select([ids]), setPlayhead(sec), splitAtPlayhead(), ' +
     'addMarker(sec) (auto-numbered, returns id), moveMarker(id, sec), removeMarker(id), ' +
     'deleteSelection(), setTransition(clipId, type|null), setEdgeTransitions(...).\n' +
+    '- await window.kadrEditor.openProject(path) refuses unsaved edits. Check saveProject() returns true.\n' +
     '- window.kadrEditor.uid() → new id; .PRESETS → export presets; .projectDuration(project); ' +
     '.evalAnim(anim, t); await .reverseClip(clipId) — reverse a video/audio clip in place ' +
     '(renders a backwards copy, swaps the clip to it; calling again un-reverses); ' +
@@ -194,7 +250,7 @@ server.registerTool('kadr_eval', {
     'await .importFiles([paths], {trackId, at}|null) — probe files into the bin (deduped by path) ' +
     'and, with a placement, lay them out back-to-back on the timeline from `at`.\n' +
     '- await window.kadr.probeMedia(path) → { asset } (probe a media file to import: then ' +
-    'addAsset({ id: uid(), ...asset })); window.kadr.writeProject(path, project); ' +
+    'addAsset({ id: uid(), ...asset })); await window.kadrEditor.saveProject() saves the active document. ' +
     'window.kadr.readProject(path).\n' +
     'Times are seconds. Animatable scalars (clip gain, transform.x/y/scale/rotation/opacity) are ' +
     'Anim objects — write { value: 0.5 }, NEVER a bare number. ' +
@@ -517,7 +573,7 @@ server.registerTool('kadr_export', {
   description:
     'Render the current Kadr project (or a time range of it) to a file and wait for completion. ' +
     'Uses the same WYSIWYG pipeline as the editor (GPU composite, effects, transitions, audio mix). ' +
-    'presetId comes from kadr_state.exportPresets (default: first mp4). For audio-only output pick ' +
+    'Specify both start and end for a range. presetId comes from kadr_state.exportPresets (default: first mp4). For audio-only output pick ' +
     'an audioOnly preset (mp3). Returns when the file is fully written.',
   inputSchema: {
     outputPath: z.string().describe('absolute output file path; extension should match the preset container'),
@@ -529,6 +585,9 @@ server.registerTool('kadr_export', {
   }
 }, async ({ outputPath, presetId, start, end, motionBlur, frameBlending }) => {
   try {
+    if ((start == null) !== (end == null) || (start != null && !(start >= 0 && end > start))) {
+      throw new Error('For a range specify both start and end, with 0 <= start < end.')
+    }
     return asText(await editorEval(`
       const ed = window.kadrEditor
       const preset = ${JSON.stringify(presetId ?? null)}

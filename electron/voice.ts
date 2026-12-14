@@ -7,7 +7,8 @@
 //
 // The driver's path is listed in claude.ts's stale-process sweep: an orphan
 // holds several GB of VRAM and the next run would OOM behind it.
-import { app, ipcMain, BrowserWindow } from 'electron'
+import { app, ipcMain, BrowserWindow, shell } from 'electron'
+import { savedProjectSources } from './storage'
 import { spawn, ChildProcess } from 'child_process'
 import { promises as fs } from 'fs'
 import { join, basename, extname, dirname, resolve } from 'path'
@@ -264,7 +265,7 @@ async function splice(req: SpliceRequest): Promise<SpliceResult> {
     return `aformat=sample_fmts=fltp:sample_rates=48000,${pan}`
   }
 
-  const args = ['-y', '-v', 'error', '-i', req.src]
+  const args = ['-n', '-v', 'error', '-i', req.src]
   for (const u of req.units) args.push('-i', u.patchPath)
 
   const filters: string[] = []
@@ -620,6 +621,13 @@ async function voiceVersions(req: VoiceVersionsRequest): Promise<VoiceVersionsRe
     set.add(base)
   }
 
+  // Only the active project determines the candidate directories. Other
+  // projects and Undo can veto a deletion, never expand its scope.
+  if (bases.size) {
+    for (const file of req.protect ?? []) keep.add(resolve(file))
+    for (const file of await savedProjectSources(req.projects ?? [], req.apply === true)) keep.add(resolve(file))
+  }
+  const only = req.only && new Set(req.only)
   const files: VoiceVersionsResult['files'] = []
   for (const [dir, set] of bases) {
     let names: string[]
@@ -632,9 +640,9 @@ async function voiceVersions(req: VoiceVersionsRequest): Promise<VoiceVersionsRe
       const m = /^(.+?)((?:\.fix(?:\d+))+)\.(wav|flac)$/i.exec(name)
       if (!m || !set.has(m[1])) continue
       const full = resolve(join(dir, name))
-      if (keep.has(full)) continue   // версия всё ещё на таймлайне
+      if (keep.has(full) || (only && !only.has(full))) continue   // версия всё ещё на таймлайне
       try {
-        const st = await fs.stat(full)
+        const st = await fs.lstat(full)
         if (st.isFile()) files.push({ path: full, name, size: st.size, mtime: st.mtimeMs })
       } catch { /* исчез между readdir и stat */ }
     }
@@ -644,13 +652,17 @@ async function voiceVersions(req: VoiceVersionsRequest): Promise<VoiceVersionsRe
   if (!req.apply) return { files, bytes }
 
   let removed = 0
+  let movedBytes = 0
   for (const f of files) {
     try {
-      await fs.unlink(f.path)
+      await shell.trashItem(f.path)
+      movedBytes += f.size
       removed++
-    } catch { /* уже нет — считаем как не удалённый, но и не ошибка */ }
+    } catch (error) {
+      throw new Error(`Не удалось переместить ${f.name} в корзину. Уже перемещено: ${removed}. ${String(error)}`)
+    }
   }
-  return { files, bytes, removed }
+  return { files, bytes: movedBytes, removed }
 }
 
 async function learn(dry: boolean, python?: string): Promise<VoiceLearnResult> {

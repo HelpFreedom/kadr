@@ -6,6 +6,13 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL_3.0-blue.svg)](LICENSE)
 
+<p>
+  <a href="https://www.youtube.com/@Black_Triangle"><img src=".github/channels/youtube.svg" alt="YouTube · Чёрный Треугольник" width="132" height="36"></a>
+  <a href="https://t.me/black_triangle_tg"><img src=".github/channels/telegram.svg" alt="Telegram · Чёрный Треугольник" width="132" height="36"></a>
+  <a href="https://max.ru/black_triangle_tg"><img src=".github/channels/max.svg" alt="MAX · Чёрный Треугольник" width="132" height="36"></a>
+  <a href="https://vkvideo.ru/@club236684424"><img src=".github/channels/vk-video.svg" alt="VK Видео · Чёрный Треугольник" width="132" height="36"></a>
+</p>
+
 В Kadr вы и помощник работаете на одном таймлайне. Выделите отрывок,
 откройте панель «AI» и попросите добавить анимированные субтитры.
 Результат виден в превью. Время, стиль и расположение можно поправить
